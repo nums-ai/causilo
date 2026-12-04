@@ -30,9 +30,9 @@ needs a way to remove features. Choose one with `removal`:
 `"missing"` uses Causilo's native missing-value handling and is the faster option.
 Fit with `use_kv_cache=True` so every coalition reuses the cached context.
 
-`"recontextualize"` follows Rundel et al. (2024), *Interpretable Machine Learning
-for TabPFN*. Each coalition gets a context containing only its own columns, so the
-model never sees a removed feature. With no features at all, it predicts the
+`"recontextualize"` is the remove-and-recontextualize method of Rundel et al. (2024).
+Each coalition gets a context containing only its own columns, so the model never
+sees a removed feature. With no features at all, it predicts the
 context's target mean (regression) or class frequencies (classification). It
 clones the estimator's parameters and leaves the estimator you pass unchanged.
 
