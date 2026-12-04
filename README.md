@@ -80,7 +80,7 @@ The TabArena evaluation for 1.5.1 is pending. [TabArena results, timing, and Par
 
 ## Documentation
 
-[Python inference](docs/inference.md) · [Checkpoints](docs/checkpoints.md) · [Examples](examples/)
+[Python inference](docs/inference.md) · [Checkpoints](docs/checkpoints.md) · [Shapley values](docs/interpretability.md) · [Examples](examples/)
 
 ## License
 
