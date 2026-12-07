@@ -14,7 +14,7 @@ from pandas.api.types import (
     is_timedelta64_dtype,
 )
 
-from ...validation import describe_column_mismatch
+from ...validation import describe_unmatched_columns
 
 
 def table_shape(table) -> tuple[int, int]:
@@ -39,10 +39,21 @@ def named_column_positions(table, expected: Iterable | None) -> np.ndarray | Non
     if not actual.is_unique:
         raise ValueError("DataFrame columns must have unique names")
     positions = actual.get_indexer(fitted)
-    if len(actual) != len(fitted) or np.any(positions < 0):
+    missing = positions < 0
+    if len(actual) != len(fitted) or missing.any():
+        unexpected = np.ones(len(actual), dtype=bool)
+        unexpected[positions[~missing]] = False
+        missing_names, unexpected_names = fitted[missing], actual[unexpected]
+        # Pandas can treat None and NaN as equal for whole indexes but not
+        # for individual lookups. Reconcile those labels for reporting only.
+        missing_nulls = missing_names.isin([None, np.nan])
+        unexpected_nulls = unexpected_names.isin([None, np.nan])
+        if missing_nulls.sum() == unexpected_nulls.sum():
+            missing_names = missing_names[~missing_nulls]
+            unexpected_names = unexpected_names[~unexpected_nulls]
         raise ValueError(
             "Prediction columns must match the names supplied during fit. "
-            + describe_column_mismatch(fitted, actual)
+            + describe_unmatched_columns(missing_names, unexpected_names)
         )
     return None if np.array_equal(positions, np.arange(len(actual))) else positions
 

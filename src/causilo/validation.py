@@ -15,12 +15,14 @@ def describe_column_mismatch(expected: Iterable, actual: Iterable) -> str:
     """
     expected = pd.Index(tuple(expected), dtype=object, tupleize_cols=False)
     actual = pd.Index(tuple(actual), dtype=object, tupleize_cols=False)
+    return describe_unmatched_columns(expected[~expected.isin(actual)], actual[~actual.isin(expected)])
+
+
+def describe_unmatched_columns(missing: pd.Index, unexpected: pd.Index) -> str:
+    """Format column names that the caller found to be unmatched."""
     details = [
         f"{label} columns: {_preview_names(names)}"
-        for label, names in (
-            ("Missing", expected[~expected.isin(actual)]),
-            ("unexpected", actual[~actual.isin(expected)]),
-        )
+        for label, names in (("Missing", missing), ("unexpected", unexpected))
         if len(names)
     ]
     return "; ".join(details)
