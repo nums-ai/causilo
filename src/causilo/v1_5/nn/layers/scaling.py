@@ -59,7 +59,7 @@ class QueryScale(nn.Module):
         if isinstance(key_count, Tensor):
             log_count = key_count.to(device=query.device, dtype=torch.float32).clamp_min(1).log().to(query.dtype)
         else:
-            log_count = query.new_tensor(math.log(max(key_count, 1)))
+            log_count = query.new_full((), math.log(max(key_count, 1)))
         log_count = log_count.reshape(-1, 1)
         if log_count.shape[0] not in (1, query.shape[0]):
             raise ValueError(f"Dense key lengths contain {log_count.shape[0]} values, expected one or {query.shape[0]}.")
