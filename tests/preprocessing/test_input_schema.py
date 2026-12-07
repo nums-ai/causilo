@@ -81,11 +81,12 @@ def test_version_1_5_column_mismatch_reports_unmatched_null_names(fit_name, quer
     train = pd.DataFrame(np.arange(6.).reshape(3, 2), columns=pd.Index([fit_name, "age"], dtype=object))
     encoder, expected = FeatureEncoder15.fit(train)
     query = train.set_axis(pd.Index([query_name, "age"], dtype=object), axis=1)
-    np.testing.assert_array_equal(encoder.transform(query), expected)
+    np.testing.assert_array_equal(encoder.transform(train.copy()), expected)
     np.testing.assert_array_equal(encoder.transform(train.iloc[:, ::-1]), expected)
 
     renamed = query.set_axis(pd.Index([query_name, "years"], dtype=object), axis=1)
     for table, missing, unexpected in (
+        (query, [fit_name], [query_name]),
         (renamed, [fit_name, "age"], [query_name, "years"]),
         (query.iloc[:, ::-1], [fit_name], [query_name]),
     ):
@@ -95,6 +96,13 @@ def test_version_1_5_column_mismatch_reports_unmatched_null_names(fit_name, quer
             "Prediction columns must match the names supplied during fit. "
             f"Missing columns: {missing!r}; unexpected columns: {unexpected!r}"
         )
+
+
+def test_version_1_5_reorders_distinct_null_names():
+    names = pd.Index([None, np.nan], dtype=object)
+    train = pd.DataFrame([[1., 20.], [2., 30.], [3., 40.]], columns=names)
+    encoder, expected = FeatureEncoder15.fit(train)
+    np.testing.assert_array_equal(encoder.transform(train.iloc[:, ::-1]), expected)
 
 
 def test_version_1_5_column_mismatch_reports_a_missing_null_name():
