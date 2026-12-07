@@ -43,17 +43,9 @@ def named_column_positions(table, expected: Iterable | None) -> np.ndarray | Non
     if len(actual) != len(fitted) or missing.any():
         unexpected = np.ones(len(actual), dtype=bool)
         unexpected[positions[~missing]] = False
-        missing_names, unexpected_names = fitted[missing], actual[unexpected]
-        # Pandas can treat None and NaN as equal for whole indexes but not
-        # for individual lookups. Reconcile those labels for reporting only.
-        missing_nulls = missing_names.isin([None, np.nan])
-        unexpected_nulls = unexpected_names.isin([None, np.nan])
-        if missing_nulls.sum() == unexpected_nulls.sum():
-            missing_names = missing_names[~missing_nulls]
-            unexpected_names = unexpected_names[~unexpected_nulls]
         raise ValueError(
             "Prediction columns must match the names supplied during fit. "
-            + describe_unmatched_columns(missing_names, unexpected_names)
+            + describe_unmatched_columns(fitted[missing], actual[unexpected])
         )
     return None if np.array_equal(positions, np.arange(len(actual))) else positions
 

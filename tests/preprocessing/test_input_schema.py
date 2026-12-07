@@ -77,19 +77,24 @@ def test_named_column_mismatch_lists_missing_and_unexpected_names():
 
 
 @pytest.mark.parametrize(("fit_name", "query_name"), [(None, np.nan), (np.nan, None)])
-def test_version_1_5_column_mismatch_excludes_matched_null_names(fit_name, query_name):
+def test_version_1_5_column_mismatch_reports_unmatched_null_names(fit_name, query_name):
     train = pd.DataFrame(np.arange(6.).reshape(3, 2), columns=pd.Index([fit_name, "age"], dtype=object))
     encoder, expected = FeatureEncoder15.fit(train)
     query = train.set_axis(pd.Index([query_name, "age"], dtype=object), axis=1)
     np.testing.assert_array_equal(encoder.transform(query), expected)
+    np.testing.assert_array_equal(encoder.transform(train.iloc[:, ::-1]), expected)
 
     renamed = query.set_axis(pd.Index([query_name, "years"], dtype=object), axis=1)
-    with pytest.raises(ValueError) as error:
-        encoder.query_layout(renamed)
-    assert str(error.value) == (
-        "Prediction columns must match the names supplied during fit. "
-        "Missing columns: ['age']; unexpected columns: ['years']"
-    )
+    for table, missing, unexpected in (
+        (renamed, [fit_name, "age"], [query_name, "years"]),
+        (query.iloc[:, ::-1], [fit_name], [query_name]),
+    ):
+        with pytest.raises(ValueError) as error:
+            encoder.query_layout(table)
+        assert str(error.value) == (
+            "Prediction columns must match the names supplied during fit. "
+            f"Missing columns: {missing!r}; unexpected columns: {unexpected!r}"
+        )
 
 
 def test_version_1_5_column_mismatch_reports_a_missing_null_name():
