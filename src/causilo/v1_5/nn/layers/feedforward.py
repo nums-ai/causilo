@@ -51,6 +51,7 @@ class FeedForward(nn.Module):
             with torch.autocast("cuda", enabled=False):
                 if self._output_weight_bf16 is not None:
                     product = _bf16_gated_product(value, gate)
+                    del value, gate  # Release both projections before allocating the output.
                     return F.linear(product, self._output_weight_bf16, self._output_bias_bf16).float()
                 return self.output(F.silu(gate.float()) * value.float())
         return self.output(F.silu(gate) * value)
