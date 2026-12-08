@@ -73,26 +73,28 @@ class Attention(nn.Module):
 
     def attend(
         self, query: Tensor, context: KVPair, weights: FrequencyWeights | None = None,
-        *, full_query_count: int | None = None,
+        *, full_query_count: int | None = None, shared_query: bool = False,
     ) -> Tensor:
         """Attend with projected tensors and return (*batch, queries, width)."""
-        batch_shape = query.shape[:-3]
+        batch_shape = context.key.shape[:-3] if shared_query else query.shape[:-3]
         attn_mask = None
         if weights is not None:
             context_rows = context.key.shape[-2]
-            bias = weights.key_bias(query)
+            bias = weights.key_bias(context.key)
             if bias.shape != (*batch_shape, context_rows):
                 raise ValueError(f"Key bias should have shape {(*batch_shape, context_rows)}, but got {bias.shape}")
             attn_mask = bias.reshape(-1, 1, 1, context_rows)
         batch_size = math.prod(batch_shape)
-        queries = query.reshape(batch_size, *query.shape[-3:])
+        queries = query.reshape(1 if shared_query else batch_size, *query.shape[-3:])
         keys = context.key.reshape(batch_size, *context.key.shape[-3:])
         values = context.value.reshape(batch_size, *context.value.shape[-3:])
         if self.scaling is not None:
             count = keys.shape[-2] if weights is None else weights
             queries = self.scaling(queries, count)
+        if shared_query:
+            queries = queries.expand(batch_size, -1, -1, -1)
         result = scaled_attention(queries, keys, values, attn_mask, full_query_count=full_query_count)
-        result = result.reshape(query.shape)
+        result = result.reshape(*batch_shape, *query.shape[-3:])
         merged = result.transpose(-3, -2).contiguous().view(*batch_shape, query.shape[-2], self.width)
         return self.output(merged)
 
