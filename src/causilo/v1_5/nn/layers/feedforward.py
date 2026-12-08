@@ -15,7 +15,7 @@ def _bf16_gated_product(value: Tensor, gate: Tensor) -> Tensor:
     ):
         from ...kernels.triton.swiglu import gated_product
 
-        return gated_product(value, gate)
+        return gated_product(value, gate, reuse_value=True)
     return (F.silu(gate.float()) * value.float()).bfloat16()
 
 

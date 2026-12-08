@@ -16,9 +16,13 @@ def _gated_product(value, gate, output, elements, block: tl.constexpr):
     tl.store(output + index, (v * silu).to(tl.bfloat16), active)
 
 
-def gated_product(value: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-    """Evaluate contiguous FP16 projections with a single BF16 output write."""
-    output = torch.empty_like(value, dtype=torch.bfloat16)
+def gated_product(value: torch.Tensor, gate: torch.Tensor, *, reuse_value: bool = False) -> torch.Tensor:
+    """Compute a BF16 product from contiguous FP16 projections.
+
+    With reuse_value=True, the result overwrites value. The caller must own
+    its storage and have no further need for its FP16 contents.
+    """
+    output = value.view(torch.bfloat16) if reuse_value else torch.empty_like(value, dtype=torch.bfloat16)
     with torch.cuda.device(value.device):
         _gated_product[(triton.cdiv(value.numel(), 256),)](value, gate, output, value.numel(), 256)
     return output

@@ -115,6 +115,27 @@ def test_swiglu_product_matches_bf16_rounding():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA SwiGLU precision")
+@pytest.mark.parametrize("size", [1, 255, 256, 257, 65537])
+@torch.inference_mode()
+def test_cuda_swiglu_can_reuse_value_storage(size):
+    pytest.importorskip("triton")
+    if torch.version.hip is not None or not precision.supports_bf16(torch.device("cuda")):
+        pytest.skip("Requires native NVIDIA BF16")
+    from causilo.v1_5.kernels.triton.swiglu import gated_product
+
+    gate_bits = torch.arange(size, device="cuda", dtype=torch.int32).to(torch.int16)
+    gate = gate_bits.clone().view(torch.float16)
+    value = gate.roll(1009)
+    expected = gated_product(value, gate)
+    actual = gated_product(value, gate, reuse_value=True)
+
+    assert actual.data_ptr() == value.data_ptr()
+    assert actual.dtype == torch.bfloat16
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    assert torch.equal(gate.view(torch.int16), gate_bits)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA SwiGLU precision")
 def test_cuda_swiglu_projects_a_wide_gate_product_in_bf16():
     device = torch.device("cuda")
     if not precision.supports_bf16(device):
