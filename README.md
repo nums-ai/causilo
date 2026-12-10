@@ -82,7 +82,7 @@ set `max_context=200_000`. Set `model_version="1.0"` to use **Causilo 1.0**.
 
 ## Documentation
 
-[Python inference](docs/inference.md) · [Checkpoints](docs/checkpoints.md) · [Examples](examples/)
+[Python inference](docs/inference.md) · [Checkpoints](docs/checkpoints.md) · [Shapley values](docs/interpretability.md) · [Examples](examples/)
 
 ## License
 
