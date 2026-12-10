@@ -35,6 +35,18 @@ class ColumnLayer(nn.Module):
         self, context: Tensor, weights: FrequencyWeights | None, *, separate_kv: bool = False,
     ) -> Tensor:
         latents = self.latents.expand(*context.shape[:-2], *self.latents.shape)
+        if (
+            context.is_cuda and torch.version.hip is None and not torch.is_grad_enabled()
+            and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.float16
+            and latents.numel() > self.latents.numel()
+        ):
+            # Every column uses the same latent queries and effective context length.
+            query, keys = self.gather._project(
+                self.latents.unsqueeze(0), context, None, separate_kv=separate_kv,
+            )
+            update = self.gather.attention.attend(query, keys, weights, shared_query=True)
+            del query, keys
+            return self.gather._finish(latents, update)
         return self.gather(latents, context, weights=weights, separate_kv=separate_kv)
 
     def prepare(self, context: Tensor, weights: FrequencyWeights | None = None) -> KVPair:

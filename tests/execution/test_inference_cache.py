@@ -20,6 +20,7 @@ from causilo.v1_5.execution.recompute import RecomputeRunner
 from causilo.v1_5.execution.runner import ModelRunner
 from causilo.v1_5.nn.cache import KVPair
 from causilo.v1_5.nn.column import ColumnLayer
+from causilo.v1_5.nn.frequency import FrequencyWeights
 from causilo.v1_5.nn.model_config import ROW_HEADS, ROW_LATENTS, ModelConfig
 from causilo.v1_5.nn.prediction import PredictionBlock
 from causilo.v1_5.nn.row import RowLayer
@@ -80,6 +81,27 @@ def test_column_prefill_normalizes_context_once_and_preserves_kv(device):
     assert norm_shapes == [latents.shape, context.shape]
     for got, want in ((actual, expected), (cache.key, expected_cache.key), (cache.value, expected_cache.value)):
         torch.testing.assert_close(got, want, atol=0, rtol=0, check_stride=True)
+
+
+@pytest.mark.parametrize("device", cpu_and_cuda)
+@pytest.mark.parametrize("weighted", [False, True])
+def test_column_gather_shares_latent_queries_across_members_and_features(device, weighted):
+    layer = ColumnLayer(width=256, heads=4, expansion=2, latents=256).to(device).eval()
+    with torch.inference_mode(), torch.autocast(device, dtype=torch.float16, enabled=device == "cuda"):
+        layer.latents.normal_()
+        context = torch.randn(2, 3, 18, 256, device=device)[..., ::2, :]
+        weights = FrequencyWeights.prepare(torch.arange(1, 10, device=device)) if weighted else None
+        latents = layer.latents.expand(2, 3, -1, -1)
+        expected = layer.gather(latents, context, weights=weights)
+        norm_shapes = []
+        with layer.gather.attention_norm.register_forward_pre_hook(
+            lambda module, args: norm_shapes.append(args[0].shape)
+        ):
+            actual = layer._gather_context(context, weights)
+
+    shared = device == "cuda" and torch.version.hip is None
+    assert norm_shapes == [(1, 256, 256) if shared else latents.shape, context.shape]
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("device", cpu_and_cuda)
