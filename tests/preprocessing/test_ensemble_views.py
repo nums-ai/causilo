@@ -28,6 +28,17 @@ def test_constant_columns_keep_mixed_missing_and_observed_values():
     np.testing.assert_array_equal(columns.transform(table), table[:, columns.order])
 
 
+@pytest.mark.parametrize(("dtype", "bits"), [(np.float32, np.uint32), (np.float64, np.uint64)])
+def test_tied_columns_canonicalize_nan_bits_after_sorting(dtype, bits):
+    context = np.array([[1, 1, 1], [2, 2, 2]], dtype=dtype)
+    columns = CanonicalColumns.fit(context, effective_rows=len(context))
+    query = np.array([[np.nan, 3, -2], [-0.0, np.nan, -np.nan]], dtype=dtype)
+    query.view(bits)[0, 0] |= 1  # Supply a noncanonical NaN payload.
+    expected = np.array([[-2, 3, np.nan], [0.0, np.nan, np.nan]], dtype=dtype)
+
+    np.testing.assert_array_equal(columns.transform(query).view(bits), expected.view(bits))
+
+
 def test_query_columns_follow_the_positive_weight_context():
     # The zero-weight row breaks the fitted tie and changes an otherwise constant column.
     table = np.array([
