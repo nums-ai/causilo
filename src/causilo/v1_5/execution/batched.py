@@ -57,19 +57,43 @@ def _bucket(state, output_type, levels):
     )
 
 
-def _capacity(state, shape, output_width):
+def _cuda_member_limit(shape, cached, different_lengths):
+    """Throughput ceilings for cross-table groups, before memory limits.
+
+    H100 sweeps showed no gain from grouping distinct long contexts. They
+    still need separate CUDA attention calls. Equal lengths can share SDPA.
+    Cached groups encode only the queries but also copy the fitted K/V.
+    """
+    if different_lengths and not cached and shape.context > 6144:
+        return 1
+    cells = shape.rows * shape.width if cached else shape.cells
+    if cells <= 4096 and shape.context <= 2048:
+        return 16
+    return 8 if cells <= 16384 else 4
+
+
+def _capacity(state, shape, output_width, *, different_lengths=False):
     dataset, runner = state.dataset, state.runner
     context, width, rows = shape
     members = len(dataset.ensemble.feature_signs)
     cached = state.caches is not None
     total = rows if cached else context + rows
-    limit = runner.member_capacity(total, width)
-    if cached or runner.device.type == "cpu":
-        workspace = estimate_table_workspace_bytes(runner.model, (1, total, width), runner.device)
-        if cached:
-            workspace += sum(cache_sizes(runner.model, context, width, runner.device, weighted=False))
-        limit = min(limit, runner._working_memory() // workspace)
-    host_bytes = 4 * (total * (4 * width + 1) + rows * max(output_width, runner.model.config.max_classes))
+    if runner.device.type == "cuda":
+        limit = _cuda_member_limit(shape, cached, different_lengths)
+    else:
+        limit = runner.member_capacity(total, width)
+    if limit < 2 * members:
+        return 1
+
+    # Price the entire padded group independently of the single-table
+    # runner's eight-member ceiling. Reserve space for a temporary cache,
+    # head activations and interpolation intermediates alongside the grid.
+    workspace = estimate_table_workspace_bytes(runner.model, (1, total, width), runner.device)
+    if cached:
+        workspace += sum(cache_sizes(runner.model, context, width, runner.device, weighted=False))
+    workspace += 8 * rows * output_width * 4
+    limit = min(limit, runner._working_memory() // workspace)
+    host_bytes = 4 * (total * (4 * width + 1) + rows * output_width)
     limit = min(limit, available_bytes(torch.device("cpu")) // host_bytes)
     return max(1, limit // members)
 
@@ -87,9 +111,11 @@ def _groups(keys, states, shapes, plan):
         else:
             by_shape[shape].append(key)
 
+    model = states[keys[0]].runner.model
+    head_width = max(model.prediction.head.output.out_features, len(plan.member_levels or ()))
     pending = []
     for shape, same in sorted(by_shape.items()):
-        capacity = _capacity(states[same[0]], shape, plan.output_width)
+        capacity = _capacity(states[same[0]], shape, head_width)
         for start in range(0, len(same), capacity):
             group = same[start:start + capacity]
             if len(group) > 1 or capacity == 1:
@@ -102,7 +128,10 @@ def _groups(keys, states, shapes, plan):
                 if (
                     2 * padded.cells * len(sizes) > 3 * sum(s.cells for s in sizes)
                     or 2 * padded.context > 3 * min(s.context for s in sizes)
-                    or len(sizes) > _capacity(states[group[0]], padded, plan.output_width)
+                    or len(sizes) > _capacity(
+                        states[group[0]], padded, head_width,
+                        different_lengths=sizes[0].context != padded.context,
+                    )
                 ):
                     yield pending
                     pending = []
