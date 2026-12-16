@@ -118,3 +118,28 @@ def test_padding_masks_logits_and_passes_valid_counts(monkeypatch):
     actual = attention(query, context, padding=padding)
     assert counts == [[5] * 3 + [7] * 3]
     torch.testing.assert_close(actual, expected)
+
+
+def test_context_prefixes_across_partial_column_tiles():
+    import torch
+
+    from causilo.v1_5.execution.chunks import context_padding
+    from causilo.v1_5.nn.layers.attention import Attention
+
+    # Select the CUDA layout logic using host tensors, so CPU CI also exercises
+    # the prefix ranges and the unmasked attention path.
+    counts = (4, 4, 7, 6)
+    spec = (torch.tensor(counts), counts)
+    layout = context_padding(spec, (4, 3), slice(2, 11), 7, torch.device("cuda"))
+    assert layout.ranges == ((slice(0, 4), 4), (slice(4, 7), 7), (slice(7, 9), 6))
+    assert layout.lengths.tolist() == [4] * 4 + [7] * 3 + [6] * 2
+    attention = Attention(16, 2, scale_query=True).eval()
+    query = torch.randn(9, 4, 16)
+    context = torch.randn(9, 7, 16)
+    with torch.inference_mode():
+        expected = torch.stack(
+            [attention(query[i], context[i, :n]) for i, n in enumerate(layout.lengths.tolist())]
+        )
+        q, kv = attention.project(query, context)
+        actual = attention.attend(q, kv, layout)
+    torch.testing.assert_close(actual, expected)
