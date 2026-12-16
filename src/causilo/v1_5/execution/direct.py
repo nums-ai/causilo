@@ -482,22 +482,22 @@ class EnsembleRunner:
             members = len(x) // len(shapes)
             lengths = tuple(s.context for s in shapes for _ in range(members))
             widths = tuple(s.width for s in shapes for _ in range(members))
-            # Small CUDA projections can change reduction order with the matrix
-            # size. Keep their original shapes before sharing the transformer.
-            small = self.device.type == "cuda" and x.shape[1] * x.shape[2] <= 4096
-            if not small and not caches and min(lengths) == max(lengths) and min(widths) == max(widths):
+            cuda = self.device.type == "cuda"
+            if not cuda and not caches and min(lengths) == max(lengths) and min(widths) == max(widths):
                 output = self._model_runner.predict(table, targets, num_classes=num_classes)
             else:
                 cache = pack_caches(caches, max(lengths), max(widths), num_classes) if caches else None
 
-                def varying(values, *, use_prefixes=True):
+                def varying(values):
                     if min(values) == max(values):
                         return None
-                    return torch.tensor(values, device=self.device), values if use_prefixes else None
+                    return torch.tensor(values, device=self.device), values
 
+                # Even large groups can leave a tiny final embedding tile. Preserve
+                # standalone CUDA projection shapes before sharing the transformer.
                 output = self._model_runner.predict_padded(
                     table, targets, num_classes=num_classes, lengths=varying(lengths),
-                    widths=varying(widths, use_prefixes=small), cache=cache, projection_shapes=shapes if small else None,
+                    widths=varying(widths), cache=cache, projection_shapes=shapes if cuda else None,
                 )
             if plan.model_output is not None:
                 output = regression_stats(output, plan.model_output, plan.member_levels)

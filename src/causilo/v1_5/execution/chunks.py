@@ -253,7 +253,7 @@ def context_padding(lengths, leading, section, width, device):
     if lengths is None:
         return None
     counts, values = lengths
-    if device.type != "cuda" or values is None:
+    if device.type != "cuda":
         return key_padding(counts, leading, section, width)
 
     # Each member contributes one prediction sequence, a set of columns or a set of rows.

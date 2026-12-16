@@ -31,7 +31,9 @@ class RowRunner:
         lengths = None
         if widths is not None:
             counts, values = widths
-            prefixes = None if values is None else tuple(n + self.block.num_latents for n in values)
+            # Dense masks can change FP16 reductions even for unpadded members
+            # of a mixed-width batch. Use valid CUDA prefixes at every width.
+            prefixes = tuple(n + self.block.num_latents for n in values)
             lengths = counts + self.block.num_latents, prefixes
         key_count = self.block.num_latents + features.shape[-2]
 

@@ -200,3 +200,77 @@ def test_context_prefixes_across_partial_column_tiles():
         q, kv = attention.project(query, context)
         actual = attention.attend(q, kv, layout)
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.pretrained
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_cached_cuda_wide_features_use_valid_row_prefixes(monkeypatch):
+    import pandas as pd
+
+    train, queries = {}, {}
+    for i in range(2):
+        rng = np.random.default_rng(4242 + i)
+        n, width = 1000 + 13 * i, 128 + i
+        x = rng.standard_normal((n + 64, width), dtype=np.float32)
+        y = np.digitize(x[:n, 0] + 0.3 * x[:n, 1], [0] if i else [-0.5, 0.5])
+        x[rng.random(x.shape) < 0.01] = np.nan
+        x = pd.DataFrame(x, columns=[f"x{j}" for j in range(width)])
+        x["cat"] = rng.choice(["red", "blue", "green", None], size=len(x))
+        train[str(i)] = (x.iloc[:n], y)
+        queries[str(i)] = x.iloc[n:]
+    model = CausiloClassifier(
+        model_version="1.5", device="cuda", use_kv_cache=True, n_estimators=1,
+    ).fit_batched(train)
+    expected = model.predict_proba_batched(queries, batch_tables=False)
+    original = ModelRunner._encode_rows
+    widths = []
+
+    def observe(self, features, *args, **kwargs):
+        widths.append(kwargs["widths"][1])
+        return original(self, features, *args, **kwargs)
+
+    monkeypatch.setattr(ModelRunner, "_encode_rows", observe)
+    for request in (queries, dict(reversed(queries.items()))):
+        result = model.predict_proba_batched(request)
+        assert list(result) == list(request)
+        for key, value in result.items():
+            np.testing.assert_allclose(value, expected[key], atol=5e-4, rtol=5e-4)
+            np.testing.assert_array_equal(value.argmax(-1), expected[key].argmax(-1))
+    assert widths == [(129, 130), (129, 130)]
+
+
+@pytest.mark.pretrained
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.parametrize("width", [65, 129])
+def test_cached_cuda_embedding_avoids_single_column_remainder(monkeypatch, width):
+    train, queries = {}, {}
+    for i in range(2):
+        rng = np.random.default_rng(83 + i)
+        x = rng.standard_normal((1064, width), dtype=np.float32)
+        y = x[:1000, 0] + 0.3 * x[:1000, 1]
+        x[rng.random(x.shape) < 0.01] = np.nan
+        train[str(i)] = (x[:1000], y)
+        queries[str(i)] = dict(X=x[1000:], output_type="quantiles", quantiles=[0.1, 0.4, 0.9])
+    model = CausiloRegressor(
+        model_version="1.5", device="cuda", use_kv_cache=True, n_estimators=2,
+    ).fit_batched(train)
+    expected = model.predict_batched(queries, batch_tables=False)
+    choose = ChunkPlan.choose
+    projections, forwards = [], []
+
+    def limited(items, workload, device):
+        plan = choose(items, workload, device)
+        if workload.stage == Stage.FEATURE_EMBEDDING:
+            # A single shared projection would leave a one-column final tile.
+            plan.limit = min(plan.limit, 4 * width - 1)
+            projections.append(items)
+        elif workload.stage == Stage.PREDICTION:
+            forwards.append(items)
+        return plan
+
+    monkeypatch.setattr(ChunkPlan, "choose", staticmethod(limited))
+    result = model.predict_batched(queries)
+    assert projections == [2 * width, 2 * width]
+    assert forwards == [4]
+    for key, value in result.items():
+        np.testing.assert_allclose(value, expected[key], atol=5e-4, rtol=5e-4)
