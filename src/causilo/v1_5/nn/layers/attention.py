@@ -98,17 +98,21 @@ class Attention(nn.Module):
             # Masked CUDA SDPA changes FP16 reduction order enough to move predictions.
             # Keep projection, scaling and output shared, but run unmasked SDPA on
             # each valid key prefix using the same backend as a standalone table.
-            result = torch.cat([
+            # SDPA accepts strided prefixes. Join in row order so merging heads
+            # does not require another transpose and copy of the entire batch.
+            parts = [
                 scaled_attention(
-                    queries[section].contiguous(), keys[section, :, :length].contiguous(),
-                    values[section, :, :length].contiguous(), full_query_count=full_query_count,
-                )
+                    queries[section], keys[section, :, :length], values[section, :, :length],
+                    full_query_count=full_query_count,
+                ).transpose(1, 2)
                 for section, length in weights.ranges
-            ])
+            ]
+            rows = parts[0] if len(parts) == 1 else torch.cat(parts)
+            merged = rows.reshape(*batch_shape, query.shape[-2], self.width)
         else:
             result = scaled_attention(queries, keys, values, attn_mask, full_query_count=full_query_count)
-        result = result.reshape(query.shape)
-        merged = result.transpose(-3, -2).contiguous().view(*batch_shape, query.shape[-2], self.width)
+            result = result.reshape(query.shape)
+            merged = result.transpose(-3, -2).contiguous().view(*batch_shape, query.shape[-2], self.width)
         return self.output(merged)
 
     def forward(self, query: Tensor, context: Tensor, *, full_query_count: int | None = None,
