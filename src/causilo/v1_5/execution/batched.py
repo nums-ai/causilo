@@ -14,7 +14,16 @@ from .fit import FitState
 from .memory import available_bytes, estimate_table_workspace_bytes
 from .outputs import member_output
 
-_LONG_CONTEXT = 6144
+# H100 throughput ceilings per padded member, before the memory budget.
+# Cached requests count only query cells here and price the KV copy separately.
+_MAX_MIXED_CONTEXT = 6144
+_SMALL_CONTEXT = 2048
+_SMALL_CELLS = 4096
+_MEDIUM_CELLS = 16384
+_SMALL_GROUP_MEMBERS = 16
+_MEDIUM_GROUP_MEMBERS = 8
+_LARGE_GROUP_MEMBERS = 4
+_MAX_PADDING_RATIO = 1.5
 
 
 class Shape(NamedTuple):
@@ -53,25 +62,26 @@ def _bucket(state, output_type, levels):
             for tensor in (pair.key, pair.value)
         ):
             return None
+    # A shared head must request the same quantiles, including complements
+    # for negative target signs. Each table still owns its inverse transform.
+    ensemble = dataset.ensemble
+    regression = None
+    if ensemble.target_signs is not None:
+        regression = (dataset.target_limits is not None, ensemble.trim_count, bool(np.any(ensemble.target_signs < 0)))
     return (
         id(runner.model), runner.device, runner.memory_budget_bytes, state.caches is not None,
-        len(dataset.ensemble.feature_signs), output_type, None if levels is None else tuple(levels),
+        len(ensemble.feature_signs), regression, output_type, None if levels is None else tuple(levels),
     )
 
 
 def _cuda_member_limit(shape, cached, different_lengths):
-    """Throughput ceilings for cross-table groups, before memory limits.
-
-    Distinct long contexts need separate attention calls. Leave them for
-    the narrower pairing rule after groups that can share SDPA are formed.
-    Cached groups encode only the queries but also copy the fitted K/V.
-    """
-    if different_lengths and not cached and shape.context > _LONG_CONTEXT:
+    """Distinct long contexts require separate attention calls on CUDA."""
+    if different_lengths and not cached and shape.context > _MAX_MIXED_CONTEXT:
         return 1
     cells = shape.rows * shape.width if cached else shape.cells
-    if cells <= 4096 and shape.context <= 2048:
-        return 16
-    return 8 if cells <= 16384 else 4
+    if cells <= _SMALL_CELLS and shape.context <= _SMALL_CONTEXT:
+        return _SMALL_GROUP_MEMBERS
+    return _MEDIUM_GROUP_MEMBERS if cells <= _MEDIUM_CELLS else _LARGE_GROUP_MEMBERS
 
 
 def _capacity(state, shape, output_width, *, different_lengths=False):
@@ -81,14 +91,10 @@ def _capacity(state, shape, output_width, *, different_lengths=False):
     else:
         total = shape.rows if cached else shape.context + shape.rows
         limit = state.runner.member_capacity(total, shape.width)
-    return _budget_capacity(state, shape, output_width, limit)
 
-
-def _budget_capacity(state, shape, output_width, limit):
     runner = state.runner
     context, width, rows = shape
     members = len(state.dataset.ensemble.feature_signs)
-    cached = state.caches is not None
     total = rows if cached else context + rows
     if limit < 2 * members:
         return 1
@@ -119,48 +125,8 @@ def _groups(keys, states, shapes, plan):
         else:
             by_shape[shape].append(key)
 
-    first = states[keys[0]]
-    model = first.runner.model
+    model = states[keys[0]].runner.model
     head_width = max(model.prediction.head.output.out_features, len(plan.member_levels or ()))
-    groups = _shape_groups(by_shape, states, shapes, head_width)
-    if (
-        first.runner.device.type != "cuda"
-        or first.caches is not None
-        or len(first.dataset.ensemble.feature_signs) != 1
-    ):
-        yield from groups
-        return
-
-    # The H100 comparison covered narrow tables with nearby lengths. Preserve
-    # existing groups and retry only singletons that passed the query chunk check.
-    by_width = defaultdict(list)
-    for group in groups:
-        shape = shapes[group[0]]
-        if (
-            len(group) == 1 and _LONG_CONTEXT < shape.context <= 10000
-            and shape.width <= 11 and shape.rows <= 128
-        ):
-            by_width[shape.width].append(group[0])
-        else:
-            yield group
-    for width in sorted(by_width):
-        candidates = sorted(by_width[width], key=shapes.__getitem__)
-        start = 0
-        while start < len(candidates):
-            group = candidates[start:start + 2]
-            if len(group) == 2:
-                left, right = (shapes[key] for key in group)
-                # Limit the context length difference to 5% of the shorter table.
-                if (
-                    20 * right.context > 21 * left.context
-                    or _budget_capacity(states[group[0]], _extent((left, right)), head_width, 2) < 2
-                ):
-                    group = group[:1]
-            yield group
-            start += len(group)
-
-
-def _shape_groups(by_shape, states, shapes, head_width):
     pending = []
     for shape, same in sorted(by_shape.items()):
         capacity = _capacity(states[same[0]], shape, head_width)
@@ -174,8 +140,8 @@ def _shape_groups(by_shape, states, shapes, head_width):
                 padded = _extent(sizes)
                 # Limit wasted cell work and the quadratic prediction attention cost.
                 if (
-                    2 * padded.cells * len(sizes) > 3 * sum(s.cells for s in sizes)
-                    or 2 * padded.context > 3 * min(s.context for s in sizes)
+                    padded.cells * len(sizes) > _MAX_PADDING_RATIO * sum(s.cells for s in sizes)
+                    or padded.context > _MAX_PADDING_RATIO * min(s.context for s in sizes)
                     or len(sizes) > _capacity(
                         states[group[0]], padded, head_width,
                         different_lengths=sizes[0].context != padded.context,

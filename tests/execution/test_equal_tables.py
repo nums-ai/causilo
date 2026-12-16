@@ -205,3 +205,22 @@ def test_unrelated_runner_error_is_not_retried(checkpoint15, mixed_data, monkeyp
     with pytest.raises(RuntimeError, match="invalid kernel"):
         model.predict_proba_batched(dict.fromkeys(train, q))
     assert attempts == [2]
+
+
+def test_regression_bucket_requires_compatible_output_plans(checkpoint15, mixed_data):
+    from dataclasses import replace
+
+    from causilo.v1_5.execution.batched import _bucket
+
+    x, _ = mixed_data
+    fitted = CausiloRegressor(
+        checkpoint_path=checkpoint15("regression"), device="cpu", n_estimators=2,
+    ).fit_batched({"table": (x, np.arange(len(x)))})
+    state = fitted._engine.batch_states["table"]
+    data = state.dataset
+    levels = np.array([0.1, 0.4])
+    signature = _bucket(state, "quantiles", levels)
+    assert signature is not None
+    positive = replace(data.ensemble, target_signs=np.ones(2))
+    for other in (replace(data, ensemble=positive), replace(data, target_limits=(0, len(x)))):
+        assert _bucket(replace(state, dataset=other), "quantiles", levels) != signature

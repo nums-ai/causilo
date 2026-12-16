@@ -120,35 +120,9 @@ def _schedule(monkeypatch, sizes, *, members=1, cached=False, budget=10**9, chun
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_long_pairs_on_full_request(monkeypatch, reverse):
-    sizes = [(1000 + 9000 * i // 99, 9 + i % 3, 64 + i % 13) for i in range(100)]
-    groups = _schedule(monkeypatch, sizes, reverse=reverse)
-    assert groups[:14] == [list(range(5))] + [list(range(i, i + 4)) for i in range(5, 57, 4)]
-    assert len(groups) == 36
-    for group in groups[14:]:
-        assert group == [99] or (len(group) == 2 and group[1] == group[0] + 3)
-
-
-def test_long_pairs_preserve_matching_lengths_and_other_paths(monkeypatch):
+def test_long_contexts_group_by_length(monkeypatch, reverse):
     sizes = [(7050, 10, 64), (7200, 10, 64), (7050, 11, 64), (7300, 10, 64)]
-    assert _schedule(monkeypatch, sizes) == [[0, 2], [1, 3]]
+    groups = _schedule(monkeypatch, sizes, reverse=reverse)
+    assert groups == [[0, 2], [1], [3]]
     assert _schedule(monkeypatch, sizes, cached=True) == [[0, 2, 1, 3]]
     assert _schedule(monkeypatch, sizes, members=2) == [[0, 2], [1], [3]]
-
-
-@pytest.mark.parametrize(
-    "other",
-    [(7100, 11, 64), (7351, 10, 64), (10001, 10, 64), (7100, 10, 129)],
-)
-def test_long_pairs_reject_width_spread_or_large_query(monkeypatch, other):
-    first = 9900 if other[0] > 10000 else 7000
-    assert all(len(g) == 1 for g in _schedule(monkeypatch, [(first, 10, 64), other]))
-
-
-def test_long_pairs_respect_padded_budget_and_chunk_limits(monkeypatch):
-    sizes = [(7000, 10, 100), (7350, 10, 64)]
-    required = 2 * ((7350 + 100) * 10 + 8 * 100 * 3 * 4)
-    assert _schedule(monkeypatch, sizes, budget=required) == [[0, 1]]
-    assert _schedule(monkeypatch, sizes, budget=required - 1) == [[0], [1]]
-    assert _schedule(monkeypatch, sizes, chunk=80) == [[0], [1]]
-    assert _schedule(monkeypatch, [(7000, 64, 64), (7050, 64, 64)]) == [[0], [1]]
