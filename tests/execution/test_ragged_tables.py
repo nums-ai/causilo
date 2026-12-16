@@ -2,21 +2,32 @@
 
 import numpy as np
 import pytest
+import torch
 
 from causilo import CausiloClassifier, CausiloRegressor
 from causilo.v1_5.execution.chunks import ChunkPlan
 from causilo.v1_5.execution.runner import ModelRunner
 
 
+@pytest.mark.parametrize("device", [
+    "cpu",
+    pytest.param("cuda", marks=[
+        pytest.mark.pretrained,
+        pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA"),
+    ]),
+])
 @pytest.mark.parametrize("cache", [False, True])
 @pytest.mark.parametrize("tiled", [False, True])
 @pytest.mark.parametrize("task", ["classification", "regression"])
-def test_ragged_forward(checkpoint15, mixed_data, monkeypatch, task, tiled, cache):
+def test_ragged_forward(checkpoint15, mixed_data, monkeypatch, task, tiled, cache, device):
     x, q = mixed_data
     y = np.arange(len(x))
     clf = task == "classification"
     cls = CausiloClassifier if clf else CausiloRegressor
-    options = dict(checkpoint_path=checkpoint15(task), device="cpu", n_estimators=2, use_kv_cache=cache)
+    # Exercise real CUDA head widths and kernels with the official 1.5 weights.
+    path = checkpoint15(task) if device == "cpu" else None
+    options = dict(model_version="1.5", checkpoint_path=path, device=device, n_estimators=2, use_kv_cache=cache)
+    tolerance = 2e-5 if device == "cpu" else 5e-4
     train = {
         "long": (x, y % 3 if clf else y),
         "short": (x.iloc[:-4].drop(columns="b"), y[:-4] % 2 if clf else y[:-4] * -1.5),
@@ -54,13 +65,13 @@ def test_ragged_forward(checkpoint15, mixed_data, monkeypatch, task, tiled, cach
         assert len(calls) == 1 and calls[0][0] == 4
         assert calls[0][2] == len(q) + (0 if cache else len(x))
         for k in queries:
-            np.testing.assert_allclose(result[k], expected[k], atol=2e-5, rtol=2e-5)
+            np.testing.assert_allclose(result[k], expected[k], atol=tolerance, rtol=tolerance)
+            if clf:
+                np.testing.assert_array_equal(result[k].argmax(-1), expected[k].argmax(-1))
 
 
 @pytest.mark.parametrize("cache", [False, True])
 def test_ragged_oom_preserves_members_and_fitted_state(checkpoint15, mixed_data, monkeypatch, cache):
-    import torch
-
     x, q = mixed_data
     y = np.arange(len(x)) % 3
     train = {str(i): (x.iloc[i:], y[i:]) for i in range(4)}
@@ -95,8 +106,6 @@ def test_ragged_oom_preserves_members_and_fitted_state(checkpoint15, mixed_data,
 
 
 def test_padding_masks_logits_and_passes_valid_counts(monkeypatch):
-    import torch
-
     from causilo.v1_5.execution.chunks import key_padding
     from causilo.v1_5.nn.layers.attention import Attention
 
@@ -121,8 +130,6 @@ def test_padding_masks_logits_and_passes_valid_counts(monkeypatch):
 
 
 def test_context_prefixes_across_partial_column_tiles():
-    import torch
-
     from causilo.v1_5.execution.chunks import context_padding
     from causilo.v1_5.nn.layers.attention import Attention
 
