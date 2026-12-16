@@ -198,13 +198,11 @@ def _predict_group(keys, states, queries, shapes, plan):
     # dummy target for both heads. Only true context prefixes can be keys.
     x = np.full((len(keys) * members, offset + rows, width), np.nan, dtype=np.float32)
     y = None if cached else np.zeros((len(x), context), dtype=np.float32)
-    lengths, widths, caches = [], [], []
+    caches = []
     for index, key in enumerate(keys):
         data = states[key].dataset
         table, layout = queries[key]
         size = shapes[key]
-        lengths.extend([size.context] * members)
-        widths.extend([size.width] * members)
         section = slice(index * members, (index + 1) * members)
         try:
             query = data.query_table(table, slice(None), layout=layout)
@@ -219,7 +217,7 @@ def _predict_group(keys, states, queries, shapes, plan):
 
     host = first.runner.predict_packed(
         x, y, num_classes=max(states[k].dataset.num_classes for k in keys), plan=plan,
-        lengths=lengths, widths=widths, caches=caches,
+        shapes=[shapes[k] for k in keys], caches=caches,
     )
     results = {}
     for key, part in zip(keys, np.split(host, len(keys)), strict=True):

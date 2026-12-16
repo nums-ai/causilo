@@ -19,6 +19,26 @@ class FeatureEmbeddingRunner:
         self.block = block
         self.chunks = ChunkRunner(device)
 
+    def project_tables(self, features, targets, context, shapes):
+        """Preserve each small table's FP32 projection before FP16 attention."""
+        count, width, rows, _ = features.shape
+        members = count // len(shapes)
+        offset = 0 if targets is None else targets.shape[-1]
+        result = features.new_zeros(count, rows, width, self.block.width)
+        for i, (length, cols, queries) in enumerate(shapes):
+            section = slice(i * members, (i + 1) * members)
+            table = features[section, :cols]
+            query = table[:, :, offset:offset + queries]
+            if targets is None:
+                embedded = self(query, None, context=context[section, :cols, :length])
+            else:
+                cells = torch.cat((table[:, :, :length], query), dim=2)
+                embedded = self(cells, targets[section, :length])
+                result[section, :length, :cols] = embedded[:, :length]
+                embedded = embedded[:, length:]
+            result[section, offset:offset + queries, :cols] = embedded
+        return result
+
     def __call__(
         self,
         features: Tensor,

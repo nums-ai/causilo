@@ -48,12 +48,15 @@ class ModelRunner:
         targets: Tensor | None,
         *,
         context: Tensor | WeightedECDF | None = None,
-        lengths=None, widths=None,
+        lengths=None, widths=None, projection_shapes=None,
         cache: BlockCache | None = None,
         weights: FrequencyWeights | None = None,
     ) -> Tensor:
         context_rows = targets.shape[-1] if targets is not None else None
-        features = self.feature_embedding(features, targets, context=context, weights=weights)
+        if projection_shapes is None:
+            features = self.feature_embedding(features, targets, context=context, weights=weights)
+        else:
+            features = self.feature_embedding.project_tables(features, targets, context, projection_shapes)
         latents = None
         last = self.model.config.column_depth - 1
         row_options = {} if widths is None else {"widths": widths}
@@ -70,7 +73,7 @@ class ModelRunner:
         del features, latents
         return self.row.pool(updated)
 
-    def predict_padded(self, table, targets, *, num_classes, lengths, widths, cache=None):
+    def predict_padded(self, table, targets, *, num_classes, lengths, widths, cache=None, projection_shapes=None):
         """Run a bounded group. Allocation failures go back to the table scheduler.
 
         The single-context replay path cannot represent different lengths.
@@ -80,10 +83,13 @@ class ModelRunner:
         if cache is not None:
             rows = self._encode_rows(
                 features, None, context=cache.column_ecdf_context, cache=cache.columns, widths=widths,
+                projection_shapes=projection_shapes,
             )
             return self.prediction.predict_cached(rows, cache.prediction, num_classes=num_classes, lengths=lengths)
         targets = targets.to(self.device)
-        rows = self._encode_rows(features, targets, lengths=lengths, widths=widths)
+        rows = self._encode_rows(
+            features, targets, lengths=lengths, widths=widths, projection_shapes=projection_shapes,
+        )
         return self.prediction(rows, targets, num_classes=num_classes, lengths=lengths)
 
     def predict(

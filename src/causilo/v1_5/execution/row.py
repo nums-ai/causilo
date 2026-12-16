@@ -4,7 +4,7 @@ import torch
 from torch import Tensor
 
 from ..nn.row import RowBlock
-from .chunks import ChunkRunner, batch_items, key_padding
+from .chunks import ChunkRunner, batch_items, context_padding
 from .memory import Stage, Workload
 
 
@@ -28,12 +28,16 @@ class RowRunner:
         leading = tuple(features.shape[:-2])
 
         # Row gathers include the learned latents before the valid feature prefix.
-        lengths = None if widths is None else widths + self.block.num_latents
+        lengths = None
+        if widths is not None:
+            counts, values = widths
+            prefixes = None if values is None else tuple(n + self.block.num_latents for n in values)
+            lengths = counts + self.block.num_latents, prefixes
         key_count = self.block.num_latents + features.shape[-2]
 
         def refine(part, section):
             context = None if latents is None else batch_items(latents, leading, section).to(part.device)
-            padding = key_padding(lengths, leading, section, key_count)
+            padding = context_padding(lengths, leading, section, key_count, part.device)
             return self.block.refine(part, context, layer_index=layer_index, padding=padding)
 
         return self.chunks.run_indexed(

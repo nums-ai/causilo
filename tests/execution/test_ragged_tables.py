@@ -6,6 +6,7 @@ import torch
 
 from causilo import CausiloClassifier, CausiloRegressor
 from causilo.v1_5.execution.chunks import ChunkPlan
+from causilo.v1_5.execution.memory import Stage
 from causilo.v1_5.execution.runner import ModelRunner
 
 
@@ -34,20 +35,31 @@ def test_ragged_forward(checkpoint15, mixed_data, monkeypatch, task, tiled, cach
     }
     queries = {"short": q.drop(columns="b"), "long": q.iloc[:-3]}
     kw = {} if clf else dict(output_type="quantiles", quantiles=[0.1, 0.4, 0.9])
-    expected = {}
-    for key, pair in train.items():
-        fitted = cls(**options).fit(*pair)
-        expected[key] = fitted.predict_proba(queries[key]) if clf else fitted.predict(queries[key], **kw)
+    singles = {key: cls(**options).fit(*pair) for key, pair in train.items()}
     model = cls(**options).fit_batched(train)
+
+    def independent():
+        return {
+            k: fitted.predict_proba(queries[k]) if clf else fitted.predict(queries[k], **kw)
+            for k, fitted in singles.items()
+        }
+
+    expected = independent()
     if tiled:
         choose = ChunkPlan.choose
+        tile_embedding = True
 
-        def limited(*args, **kwargs):
-            plan = choose(*args, **kwargs)
-            plan.limit = min(plan.limit, 3 if len(args) and args[0] < 100 else 37)
+        def limited(items, workload, device):
+            plan = choose(items, workload, device)
+            if tile_embedding or workload.stage != Stage.FEATURE_EMBEDDING:
+                plan.limit = min(plan.limit, 3 if items < 100 else 37)
             return plan
 
         monkeypatch.setattr(ChunkPlan, "choose", staticmethod(limited))
+        # Standalone CUDA projections can round differently with different
+        # embedding tiles. Also compare with only the transformer tiled below.
+        tiled_expected = independent()
+        tile_embedding = False
     calls = []
     original = ModelRunner._encode_rows
 
@@ -58,16 +70,54 @@ def test_ragged_forward(checkpoint15, mixed_data, monkeypatch, task, tiled, cach
     monkeypatch.setattr(ModelRunner, "_encode_rows", observe)
     predict = model.predict_proba_batched if clf else model.predict_batched
     request = {k: dict(X=v, **kw) for k, v in queries.items()}
-    for order in (request, dict(reversed(request.items()))):
+    def check(order, reference):
         calls.clear()
         result = predict(order)
         assert list(result) == list(order)
         assert len(calls) == 1 and calls[0][0] == 4
         assert calls[0][2] == len(q) + (0 if cache else len(x))
         for k in queries:
-            np.testing.assert_allclose(result[k], expected[k], atol=tolerance, rtol=tolerance)
+            np.testing.assert_allclose(result[k], reference[k], atol=tolerance, rtol=tolerance)
             if clf:
-                np.testing.assert_array_equal(result[k].argmax(-1), expected[k].argmax(-1))
+                np.testing.assert_array_equal(result[k].argmax(-1), reference[k].argmax(-1))
+
+    for order in (request, dict(reversed(request.items()))):
+        check(order, expected)
+        if tiled:
+            tile_embedding = True
+            check(order, tiled_expected)
+            tile_embedding = False
+
+
+@pytest.mark.parametrize("cache", [False, True])
+def test_project_tables_preserves_feature_shapes_and_query_offset(cache):
+    from causilo.v1_5.execution.column import FeatureEmbeddingRunner
+
+    shapes = [(4, 3, 2), (5, 2, 1)]
+    offset = 0 if cache else 5
+    features = torch.randn(4, 3, offset + 2, 1)
+    context = torch.randn(4, 3, 5, 1) if cache else None
+    targets = None if cache else torch.randn(4, 5)
+    calls = []
+
+    def project(cells, reference, labels):
+        calls.append((cells.shape, reference.shape if cache else labels.shape))
+        return cells
+
+    project.width = 1
+    runner = FeatureEmbeddingRunner(project, torch.device("cpu"))
+    actual = runner.project_tables(features, targets, context, shapes)
+    expected = torch.zeros_like(actual)
+    for index, (length, width, queries) in enumerate(shapes):
+        section = slice(2 * index, 2 * index + 2)
+        rows = queries if cache else length + queries
+        assert calls[index] == ((2, width, rows, 1), (2, width, length, 1) if cache else (2, width, length))
+        if not cache:
+            expected[section, :length, :width] = features[section, :width, :length].transpose(1, 2)
+        expected[section, offset:offset + queries, :width] = features[
+            section, :width, offset:offset + queries
+        ].transpose(1, 2)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("cache", [False, True])
