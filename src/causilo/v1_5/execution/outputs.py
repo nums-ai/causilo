@@ -1,5 +1,7 @@
 """Restore Causilo 1.5 member outputs to their fitted class order and target units."""
 
+from dataclasses import dataclass
+
 import numpy as np
 
 MEAN_LEVELS = np.r_[0.0001, np.arange(1, 1000) / 1000, 0.9999]
@@ -106,3 +108,44 @@ def finish_trimmed_quantiles(quantiles, output_type, target_limits):
         integrated = np.einsum("ij,j->i", quantiles, _MEAN_WEIGHTS)
         return integrated + lower * (_MEAN_MASS[0] * 0.5) + upper * (_MEAN_MASS[-1] * 0.5)
     return quantiles
+
+
+@dataclass(frozen=True)
+class MemberOutput:
+    """Shared head settings. Reduction always uses the individual fitted dataset."""
+
+    output_type: str | None
+    model_output: str | None
+    levels: np.ndarray | None = None
+    member_levels: list[float] | None = None
+    alignment: tuple | None = None
+    output_width: int = 0
+
+    def combine(self, dataset, outputs):
+        ensemble = dataset.ensemble
+        if ensemble.class_permutations is not None:
+            combine = classification_logits if self.output_type == "logits" else classification_probabilities
+            return combine(outputs, ensemble.class_permutations)
+        if dataset.target_limits is not None:
+            return trimmed_regression_predictions(
+                outputs, dataset.target_preprocessor, ensemble.target_signs, output_type=self.output_type,
+                levels=self.levels, alignment=self.alignment, target_limits=dataset.target_limits,
+                trim=ensemble.trim_count,
+            )
+        return regression_predictions(
+            outputs, dataset.target_preprocessor, ensemble.target_signs,
+            output_type=self.output_type, levels=self.levels,
+        )
+
+
+def member_output(dataset, output_type, levels, model):
+    if dataset.ensemble.class_permutations is not None:
+        return MemberOutput(output_type, None)
+    if dataset.target_limits is not None:
+        levels, member_levels, alignment = trimmed_member_quantiles(output_type, levels)
+        model_output = "raw" if levels is None else "quantiles"
+        native_width = model.prediction.head.output.out_features
+        width = max(native_width, len(member_levels)) if member_levels is not None else native_width
+        return MemberOutput(output_type, model_output, levels, member_levels, alignment, width)
+    member_levels = member_quantile_levels(output_type, levels, dataset.ensemble.target_signs)
+    return MemberOutput(output_type, output_type, levels, member_levels)

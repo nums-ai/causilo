@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from causilo import CausiloClassifier, CausiloRegressor
-from causilo.v1_5.execution import direct, prediction
+from causilo.v1_5.execution import direct, outputs
 from causilo.v1_5.execution.direct import EnsembleRunner
 from causilo.v1_5.execution.recompute import RecomputeRunner
 from causilo.v1_5.execution.runner import ModelRunner
@@ -77,7 +77,7 @@ def test_failed_window_releases_uncommitted_outputs_before_retry(checkpoint15, m
     expected = model.predict_logits(query)
     predict_window = runner.predict_cached_window
     predict_one = runner.predict_cached
-    combine = prediction.classification_logits
+    combine = outputs.classification_logits
     windows = []
     discarded = []
     retried = []
@@ -102,7 +102,7 @@ def test_failed_window_releases_uncommitted_outputs_before_retry(checkpoint15, m
     monkeypatch.setattr(runner, "cached_query_window", lambda *args, **kwargs: 4)
     monkeypatch.setattr(runner, "_cache_replay_ceiling", lambda: 2**62)
     monkeypatch.setattr(runner, "predict_cached_window", track_window)
-    monkeypatch.setattr(prediction, "classification_logits", fail_second_chunk)
+    monkeypatch.setattr(outputs, "classification_logits", fail_second_chunk)
     monkeypatch.setattr(runner, "predict_cached", track_retry)
     np.testing.assert_array_equal(model.predict_logits(query), expected)
     assert windows == [2, 2]

@@ -472,6 +472,14 @@ class EnsembleRunner:
                 start += size
         return concatenate_parts(predictions, axis=0)
 
+    def predict_packed(self, x, y, *, num_classes, plan) -> np.ndarray:
+        """Run a capacity-checked group of complete, unweighted ensembles."""
+        with self._inference():
+            output = self._model_runner.predict(torch.from_numpy(x), torch.from_numpy(y), num_classes=num_classes)
+            if plan.model_output is not None:
+                output = regression_stats(output, plan.model_output, plan.member_levels)
+            return output.float().cpu().numpy()
+
     def predict_table(
         self, dataset: PreparedDataset, table: FeatureTable, *, output_type=None, levels=None,
         replay_contexts=None, finish=None,
