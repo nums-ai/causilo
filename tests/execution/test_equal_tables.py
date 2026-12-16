@@ -8,14 +8,12 @@ from causilo import CausiloClassifier, CausiloRegressor
 from causilo.v1_5.execution.runner import ModelRunner
 
 
-def record_forwards(monkeypatch, fail_above=None):
+def record_forwards(monkeypatch):
     calls = []
     original = ModelRunner.predict
 
     def observe(self, table, targets, **kwargs):
         calls.append((table.shape, targets.clone()))
-        if fail_above and len(table) > fail_above:
-            raise torch.cuda.OutOfMemoryError("injected allocation failure")
         return original(self, table, targets, **kwargs)
 
     monkeypatch.setattr(ModelRunner, "predict", observe)
@@ -73,3 +71,129 @@ def test_regression_reduces_each_table_in_its_own_units(
     assert [shape[0] for shape, _ in calls] == [2 * members]
     for key in train:
         np.testing.assert_allclose(result[key], expected[key], rtol=2e-5, atol=2e-5)
+
+
+@pytest.mark.parametrize("cache", [False, True])
+def test_interleaved_shapes_and_class_counts(checkpoint15, mixed_data, monkeypatch, cache):
+    x, q = mixed_data
+    y = np.arange(len(x))
+    train = {
+        "first": (x, y % 2),
+        "short": (x.iloc[:-1], y[:-1] % 2),
+        "classes": (x, y % 3),
+        "columns": (x.drop(columns="b"), y % 2),
+        "queries": (x, y % 2),
+        "last": (x, (y + 1) % 2),
+    }
+    model = CausiloClassifier(
+        checkpoint_path=checkpoint15("classification"),
+        n_estimators=1,
+        device="cpu",
+        use_kv_cache=cache,
+    ).fit_batched(train)
+    queries = dict.fromkeys(train, q)
+    queries.update(columns=q.drop(columns="b"), queries=q.iloc[:-1])
+    expected = {k: model.predict_proba_batched({k: v})[k] for k, v in queries.items()}
+    calls = record_forwards(monkeypatch)
+    actual = model.predict_proba_batched(queries)
+    assert list(actual) == list(queries)
+    assert [shape[0] for shape, _ in calls] == ([] if cache else [2, 1, 1, 1, 1])
+    for key in train:
+        np.testing.assert_allclose(actual[key], expected[key], atol=2e-5, rtol=2e-5)
+
+
+def test_separate_regression_levels_and_heads(checkpoint15, mixed_data, monkeypatch):
+    x, q = mixed_data
+    train = {str(k): (x, np.arange(len(x)) * (k + 1)) for k in range(4)}
+    model = CausiloRegressor(
+        checkpoint_path=checkpoint15("regression"),
+        n_estimators=2,
+        device="cpu",
+    ).fit_batched(train)
+    queries = {
+        "0": dict(X=q, output_type="quantiles", quantiles=[0.1, 0.8]),
+        "1": dict(X=q, output_type="quantiles", quantiles=[0.2, 0.9]),
+        "2": dict(X=q, output_type="mean"),
+        "3": dict(X=q, output_type="quantiles", quantiles=[0.1, 0.8]),
+    }
+    expected = {k: model.predict_batched({k: v})[k] for k, v in queries.items()}
+    calls = record_forwards(monkeypatch)
+    actual = model.predict_batched(queries)
+    assert [shape[0] for shape, _ in calls] == [4, 2, 2]
+    for key in queries:
+        np.testing.assert_allclose(actual[key], expected[key], atol=2e-5, rtol=2e-5)
+
+
+def test_oom_retries_same_tables_members_and_queries(checkpoint15, mixed_data, monkeypatch):
+    x, q = mixed_data
+    train = {str(k): (x, (np.arange(len(x)) + k) % 3) for k in range(4)}
+    model = CausiloClassifier(
+        checkpoint_path=checkpoint15("classification"),
+        n_estimators=2,
+        device="cpu",
+    ).fit_batched(train)
+    expected = {k: model.predict_proba_batched({k: q})[k] for k in train}
+    attempts = []
+    original = ModelRunner.predict
+
+    def limited(self, table, targets, **kwargs):
+        attempts.append((len(table), table.shape[1] - len(x)))
+        assert targets.shape[1] == len(x)
+        if len(table) > 1 or table.shape[1] > len(x) + len(q) // 2:
+            raise torch.cuda.OutOfMemoryError("injected allocation failure")
+        return original(self, table, targets, **kwargs)
+
+    monkeypatch.setattr(ModelRunner, "predict", limited)
+    actual = model.predict_proba_batched(dict.fromkeys(train, q))
+    assert attempts[:4] == [(n, len(q)) for n in (8, 4, 2, 1)]
+    for key in train:
+        np.testing.assert_allclose(actual[key], expected[key], atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("reason", ["chunk", "capacity", "sampled", "ecoc"])
+def test_ineligible_tables_stay_on_existing_path(checkpoint15, mixed_data, monkeypatch, reason):
+    from causilo.v1_5.execution.direct import EnsembleRunner
+
+    x, q = mixed_data
+    classes = 13 if reason == "ecoc" else 3
+    kwargs = {"max_context": 12} if reason == "sampled" else {}
+    train = {str(k): (x, (np.arange(len(x)) + k) % classes) for k in range(2)}
+    model = CausiloClassifier(
+        checkpoint_path=checkpoint15("classification"),
+        n_estimators=2,
+        device="cpu",
+        **kwargs,
+    ).fit_batched(train)
+    expected = {k: model.predict_proba_batched({k: q})[k] for k in train}
+    if reason == "chunk":
+        monkeypatch.setattr(EnsembleRunner, "query_batch_size", lambda *args, **kwargs: 3)
+    if reason == "capacity":
+        monkeypatch.setattr(EnsembleRunner, "member_capacity", lambda *args: 2)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail(f"packed incompatible {reason} tables")
+
+    monkeypatch.setattr(EnsembleRunner, "predict_packed", unexpected)
+    actual = model.predict_proba_batched(dict.fromkeys(train, q))
+    for key in train:
+        np.testing.assert_allclose(actual[key], expected[key], atol=2e-5, rtol=2e-5)
+
+
+def test_unrelated_runner_error_is_not_retried(checkpoint15, mixed_data, monkeypatch):
+    x, q = mixed_data
+    train = dict.fromkeys(["a", "b"], (x, np.arange(len(x)) % 2))
+    model = CausiloClassifier(
+        checkpoint_path=checkpoint15("classification"),
+        n_estimators=1,
+        device="cpu",
+    ).fit_batched(train)
+    attempts = []
+
+    def fail(self, table, targets, **kwargs):
+        attempts.append(len(table))
+        raise RuntimeError("invalid kernel")
+
+    monkeypatch.setattr(ModelRunner, "predict", fail)
+    with pytest.raises(RuntimeError, match="invalid kernel"):
+        model.predict_proba_batched(dict.fromkeys(train, q))
+    assert attempts == [2]
