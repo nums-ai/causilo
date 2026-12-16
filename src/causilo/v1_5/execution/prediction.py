@@ -116,7 +116,7 @@ def predict_context(
     return concatenate_parts(chunks, axis=0)
 
 
-def predict_contexts(engine: Engine, queries, output_options):
+def predict_contexts(engine: Engine, queries, output_options, *, batch_tables=True):
     """Predict each requested table using its own fitted context."""
 
     def single(key):
@@ -128,4 +128,6 @@ def predict_contexts(engine: Engine, queries, output_options):
         except (ValueError, TypeError) as error:
             raise type(error)(f"Table {key!r}: {error}") from error
 
+    if not batch_tables or len(queries) < 2:
+        return {key: single(key) for key in queries}
     return predict_groups(engine.batch_states, queries, output_options, single)

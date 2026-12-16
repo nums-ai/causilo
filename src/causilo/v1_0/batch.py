@@ -17,7 +17,12 @@ def prepare_query(state, table):
     return state.dataset.query_tables(table)
 
 
-def predict_batched(engine, tables):
+def predict_batched(engine, tables, *, batch_tables=True):
     queries, output_options = prepare_queries(engine, tables, prepare_query)
     states = {key: engine.batch_states[key] for key in queries}
+    if not batch_tables:
+        return {
+            key: predict_contexts(engine.model, {key: states[key]}, {key: query}, output_options, engine.device)[key]
+            for key, query in queries.items()
+        }
     return predict_contexts(engine.model, states, queries, output_options, engine.device)

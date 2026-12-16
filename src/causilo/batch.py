@@ -62,10 +62,12 @@ def prepare_queries(engine, tables, prepare_query):
     return queries, outputs
 
 
-def predict_batched(estimator, tables):
+def predict_batched(estimator, tables, *, batch_tables=True):
     engine = getattr(estimator, "_engine", None)
     if engine is None or (engine.state is None and engine.batch_states is None):
         raise NotFittedError("Call fit_batched successfully before batched prediction")
     if engine.batch_states is None:
         raise ValueError("This estimator was fitted with fit; use predict or refit with fit_batched")
-    return runtime_for(engine.source.architecture).predict_batched(engine, tables)
+    if not isinstance(batch_tables, bool):
+        raise TypeError("batch_tables must be a boolean")
+    return runtime_for(engine.source.architecture).predict_batched(engine, tables, batch_tables=batch_tables)

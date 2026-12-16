@@ -270,18 +270,19 @@ class CausiloClassifier(ClassifierMixin, BaseEstimator):
 
         return fit_batched(self, tables, "classification")
 
-    def predict_proba_batched(self, tables):
+    def predict_proba_batched(self, tables, *, batch_tables: bool = True):
         """Return {table_id: probabilities} for any subset of fitted IDs.
 
         Values are query tables. Columns follow classes_batched_[table_id].
+        Set batch_tables=False to predict one table at a time.
         """
         from .batch import predict_batched
 
-        return predict_batched(self, tables)
+        return predict_batched(self, tables, batch_tables=batch_tables)
 
-    def predict_batched(self, tables):
-        """Return {table_id: labels}, preserving the input ID order."""
-        probabilities = self.predict_proba_batched(tables)
+    def predict_batched(self, tables, *, batch_tables: bool = True):
+        """Return labels in input ID order. Set batch_tables=False for serial tables."""
+        probabilities = self.predict_proba_batched(tables, batch_tables=batch_tables)
         return {
             key: self.classes_batched_[key][values.argmax(axis=1)]
             for key, values in probabilities.items()
@@ -391,13 +392,14 @@ class CausiloRegressor(RegressorMixin, BaseEstimator):
 
         return fit_batched(self, tables, "regression")
 
-    def predict_batched(self, tables):
+    def predict_batched(self, tables, *, batch_tables: bool = True):
         """Predict any subset of fitted IDs, with independent output settings.
 
         Each value is X (mean output), or a mapping with X, output_type and
         optional quantiles. Output types and quantile rules match predict().
+        Set batch_tables=False to predict one table at a time.
         Returns {table_id: array} in input ID order.
         """
         from .batch import predict_batched
 
-        return predict_batched(self, tables)
+        return predict_batched(self, tables, batch_tables=batch_tables)

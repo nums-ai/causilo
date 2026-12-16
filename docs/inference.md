@@ -186,10 +186,16 @@ Query any subset of fitted IDs; results preserve query ID order. Each query
 must match its fitted schema and contain at least one row. An empty mapping
 returns `{}`.
 
-1.0 can group compatible members from different tables into one model call.
-1.5 processes tables in order and batches ensemble members within each table.
-The same batch can therefore have different throughput and peak memory use
-across the two versions.
+Both versions can run compatible tables together. In 1.5, each group
+keeps complete ensembles. Grouping depends on table shape, ensemble size,
+cache placement and available memory. It can improve throughput and raise
+peak memory because of padding and temporary cache copies.
+
+Pass `batch_tables=False` to `predict_batched` or `predict_proba_batched`
+to process one table at a time on the same fitted estimator. For example,
+`regressor.predict_batched(queries, batch_tables=False)` validates the
+whole request first and preserves within-table ensemble batching. The
+setting applies only to that call.
 
 Constructor options apply to all tables. Both `fit` and `fit_batched` replace
 the previous fit; a failed refit leaves the estimator unfitted. Use the

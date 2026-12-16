@@ -4,6 +4,6 @@ from ..batch import prepare_queries
 from .execution.prediction import predict_contexts, prepare_query
 
 
-def predict_batched(engine, tables):
+def predict_batched(engine, tables, *, batch_tables=True):
     queries, output_options = prepare_queries(engine, tables, prepare_query)
-    return predict_contexts(engine, queries, output_options)
+    return predict_contexts(engine, queries, output_options, batch_tables=batch_tables)

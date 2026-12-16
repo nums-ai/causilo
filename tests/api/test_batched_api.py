@@ -386,3 +386,57 @@ def test_real_checkpoint_batched_parity(device, constructor, cache):
     actual = method(queries)
     for key in queries:
         np.testing.assert_allclose(actual[key], expected[key], atol=5e-4, rtol=5e-4)
+
+
+@pytest.mark.parametrize("version", ["1.0", "1.5"])
+@pytest.mark.parametrize("task", ["classification", "regression"])
+def test_serial_table_option_validates_before_execution(
+    small_checkpoints, checkpoint15, mixed_data, monkeypatch, version, task,
+):
+    from causilo.v1_0 import batch as legacy
+    from causilo.v1_5.execution import prediction
+
+    x, q = mixed_data
+    clf = task == "classification"
+    cls = CausiloClassifier if clf else CausiloRegressor
+    y = np.arange(len(x))
+    train = {"a": (x, y % 3 if clf else y), "b": (x, y % 2 if clf else -y)}
+    fitted = cls(
+        model_version=version, checkpoint_path=checkpoint15(task) if version == "1.5" else None,
+        device="cpu", n_estimators=2, use_kv_cache=True,
+    ).fit_batched(train)
+    request = {"b": q, "a": q.iloc[:4]}
+    if not clf:
+        request["a"] = dict(X=q.iloc[:4], output_type="quantiles", quantiles=[0.25, 0.8])
+    predict = fitted.predict_proba_batched if clf else fitted.predict_batched
+    expected = {k: predict({k: v})[k] for k, v in request.items()}
+    calls = []
+    module, method = (legacy, "predict_contexts") if version == "1.0" else (prediction, "predict_context")
+    original = getattr(module, method)
+
+    def observe(*args, **kwargs):
+        if version == "1.0":
+            assert len(args[1]) == 1
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, method, observe)
+    with pytest.raises(ValueError, match="unknown fitted table ID"):
+        predict({**request, "bad": q}, batch_tables=False)
+    with pytest.raises(TypeError, match="batch_tables"):
+        predict(request, batch_tables="false")
+    assert predict({}, batch_tables=False) == {}
+    assert not calls
+    result = predict(request, batch_tables=False)
+    assert len(calls) == 2 and list(result) == list(request)
+    for k in result:
+        np.testing.assert_array_equal(result[k], expected[k])
+    if clf:
+        labels = fitted.predict_batched(request, batch_tables=False)
+        assert len(calls) == 4
+        for k in result:
+            np.testing.assert_array_equal(labels[k], fitted.classes_batched_[k][expected[k].argmax(-1)])
+    if clf and version == "1.5":
+        calls.clear()
+        predict(request)
+        assert not calls
