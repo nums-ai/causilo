@@ -472,10 +472,25 @@ class EnsembleRunner:
                 start += size
         return concatenate_parts(predictions, axis=0)
 
-    def predict_packed(self, x, y, *, num_classes, plan) -> np.ndarray:
+    def predict_packed(self, x, y, *, num_classes, plan, lengths, widths, caches) -> np.ndarray:
         """Run a capacity-checked group of complete, unweighted ensembles."""
+        from .cache import pack_caches
+
         with self._inference():
-            output = self._model_runner.predict(torch.from_numpy(x), torch.from_numpy(y), num_classes=num_classes)
+            table = torch.from_numpy(x)
+            targets = None if y is None else torch.from_numpy(y)
+            if not caches and min(lengths) == max(lengths) and min(widths) == max(widths):
+                output = self._model_runner.predict(table, targets, num_classes=num_classes)
+            else:
+                cache = pack_caches(caches, max(lengths), max(widths), num_classes) if caches else None
+
+                def varying(values):
+                    return None if min(values) == max(values) else torch.tensor(values, device=self.device)
+
+                output = self._model_runner.predict_padded(
+                    table, targets, num_classes=num_classes, lengths=varying(lengths),
+                    widths=varying(widths), cache=cache,
+                )
             if plan.model_output is not None:
                 output = regression_stats(output, plan.model_output, plan.member_levels)
             return output.float().cpu().numpy()

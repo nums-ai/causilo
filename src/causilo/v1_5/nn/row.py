@@ -3,6 +3,7 @@
 import torch
 from torch import Tensor, nn
 
+from .frequency import KeyPadding
 from .layers.attention import Attention
 from .layers.feedforward import FeedForward
 from .layers.normalization import create_norm, feedforward_residual, large_residual
@@ -23,10 +24,11 @@ class RowLayer(nn.Module):
         self.feedforward_norm = create_norm(width)
 
     @staticmethod
-    def _gather(latents: Tensor, features: Tensor, attention: Attention, norm: nn.Module) -> Tensor:
+    def _gather(latents: Tensor, features: Tensor, attention: Attention, norm: nn.Module,
+                padding: KeyPadding | None = None) -> Tensor:
         query = norm(latents)
         context = torch.cat((query, norm(features)), dim=-2)
-        return latents + attention(query, context)
+        return latents + attention(query, context, padding=padding)
 
     def replay_features(self, features: Tensor, broadcast_latents: Tensor) -> Tensor:
         """Update a feature slice from the latent state of the full row."""
@@ -35,9 +37,9 @@ class RowLayer(nn.Module):
         return features + self.broadcast(query, context)
 
     def _mix_tokens(
-        self, latents: Tensor, features: Tensor, *, keep_features: bool = True,
+        self, latents: Tensor, features: Tensor, *, keep_features: bool = True, padding=None,
     ) -> tuple[Tensor, Tensor, Tensor]:
-        broadcast_latents = self._gather(latents, features, self.gather, self.gather_norm)
+        broadcast_latents = self._gather(latents, features, self.gather, self.gather_norm, padding)
         # Replay will reconstruct feature updates from the gathered latents on demand.
         combined = torch.cat((broadcast_latents, features), dim=-2) if keep_features else broadcast_latents
         full_query_count = None if keep_features else ROW_LATENTS + features.shape[-2]
@@ -62,9 +64,9 @@ class RowLayer(nn.Module):
         updated, _, broadcast_latents = self._mix_tokens(latents, features, keep_features=False)
         return updated, broadcast_latents
 
-    def forward(self, latents: Tensor, features: Tensor, *, packed: bool = False) -> Tensor | tuple[Tensor, Tensor]:
+    def forward(self, latents: Tensor, features: Tensor, *, packed: bool = False, padding=None) -> Tensor | tuple[Tensor, Tensor]:
         if not self.final:
-            updated, combined, _ = self._mix_tokens(latents, features)
+            updated, combined, _ = self._mix_tokens(latents, features, padding=padding)
             features = combined[..., ROW_LATENTS:, :]
             if not packed:
                 return updated, features
@@ -76,8 +78,8 @@ class RowLayer(nn.Module):
 
         # Only latents reach the prediction block. The final layer uses both
         # learned projections to gather feature context into those latents.
-        latents = self._gather(latents, features, self.broadcast, self.broadcast_norm)
-        latents = self._gather(latents, features, self.gather, self.gather_norm)
+        latents = self._gather(latents, features, self.broadcast, self.broadcast_norm, padding)
+        latents = self._gather(latents, features, self.gather, self.gather_norm, padding)
         updated = latents + self.feedforward(self.feedforward_norm(latents))
         return updated if packed else (updated, features)
 
@@ -101,8 +103,8 @@ class RowBlock(nn.Module):
         """Concatenate normalized latents into a fixed-width row vector."""
         return self.output_norm(latents).flatten(-2)
 
-    def refine(self, features: Tensor, latents: Tensor | None, *, layer_index: int) -> Tensor:
+    def refine(self, features: Tensor, latents: Tensor | None, *, layer_index: int, padding=None) -> Tensor:
         if latents is None:
             latents = self.latents.to(features).expand(*features.shape[:-2], self.num_latents, self.width)
         layer = self.layers[layer_index]
-        return layer(latents, features, packed=True)
+        return layer(latents, features, packed=True, padding=padding)

@@ -6,7 +6,7 @@ import torch
 from torch import Tensor, nn
 
 from .cache import KVPair
-from .frequency import FrequencyWeights
+from .frequency import KeyWeights
 from .layers.attention import AttentionLayer
 from .layers.normalization import feedforward_residual, large_residual
 from .model_config import COLUMN_HEADS, COLUMN_LATENTS, EXPANSION, ModelConfig
@@ -32,12 +32,12 @@ class ColumnLayer(nn.Module):
         self.latents = nn.Parameter(torch.empty(latents, width))
 
     def _gather_context(
-        self, context: Tensor, weights: FrequencyWeights | None, *, separate_kv: bool = False,
+        self, context: Tensor, weights: KeyWeights | None, *, separate_kv: bool = False,
     ) -> Tensor:
         latents = self.latents.expand(*context.shape[:-2], *self.latents.shape)
         return self.gather(latents, context, weights=weights, separate_kv=separate_kv)
 
-    def prepare(self, context: Tensor, weights: FrequencyWeights | None = None) -> KVPair:
+    def prepare(self, context: Tensor, weights: KeyWeights | None = None) -> KVPair:
         """Summarize context rows into broadcast K/V for tiled replay."""
         return self.broadcast.prepare(self._gather_context(context, weights))
 
@@ -45,14 +45,14 @@ class ColumnLayer(nn.Module):
         """Broadcast prepared column context to the query rows."""
         return self.broadcast.query(rows, context)
 
-    def forward(self, rows: Tensor, context_rows: int, weights: FrequencyWeights | None = None) -> Tensor:
+    def forward(self, rows: Tensor, context_rows: int, weights: KeyWeights | None = None) -> Tensor:
         """Update (*batch, context + query rows, width) without mixing columns."""
         latents = self._gather_context(rows[..., :context_rows, :], weights)
         return self.broadcast(rows, latents)
 
     def build_context(
         self, rows: Tensor, context_rows: int,
-        weights: FrequencyWeights | None = None,
+        weights: KeyWeights | None = None,
     ) -> tuple[Tensor, KVPair]:
         """Update the context rows and return the broadcast K/V for this layer."""
         latents = self._gather_context(rows[..., :context_rows, :], weights, separate_kv=True)

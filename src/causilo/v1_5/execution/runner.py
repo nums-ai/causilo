@@ -48,6 +48,7 @@ class ModelRunner:
         targets: Tensor | None,
         *,
         context: Tensor | WeightedECDF | None = None,
+        lengths=None, widths=None,
         cache: BlockCache | None = None,
         weights: FrequencyWeights | None = None,
     ) -> Tensor:
@@ -55,11 +56,12 @@ class ModelRunner:
         features = self.feature_embedding(features, targets, context=context, weights=weights)
         latents = None
         last = self.model.config.column_depth - 1
+        row_options = {} if widths is None else {"widths": widths}
         for index in range(last + 1):
             features = self.columns(
-                features, index, context_rows, cache=cache, weights=weights,
+                features, index, context_rows, cache=cache, weights=weights, lengths=lengths,
             )
-            updated = self.row.refine(features, latents, index)
+            updated = self.row.refine(features, latents, index, **row_options)
             if index != last:
                 latents, features = updated.split((ROW_LATENTS, features.shape[-2]), dim=-2)
                 # Keep the latent prefix without retaining the full grid through the next row layer.
@@ -67,6 +69,22 @@ class ModelRunner:
                 del updated
         del features, latents
         return self.row.pool(updated)
+
+    def predict_padded(self, table, targets, *, num_classes, lengths, widths, cache=None):
+        """Run a bounded group. Allocation failures go back to the table scheduler.
+
+        The single-context replay path cannot represent different lengths.
+        Padding is NaN for ECDF fitting and +inf in a cached sorted reference.
+        """
+        features = column_features(table.to(self.device))
+        if cache is not None:
+            rows = self._encode_rows(
+                features, None, context=cache.column_ecdf_context, cache=cache.columns, widths=widths,
+            )
+            return self.prediction.predict_cached(rows, cache.prediction, num_classes=num_classes, lengths=lengths)
+        targets = targets.to(self.device)
+        rows = self._encode_rows(features, targets, lengths=lengths, widths=widths)
+        return self.prediction(rows, targets, num_classes=num_classes, lengths=lengths)
 
     def predict(
         self,

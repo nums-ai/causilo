@@ -4,9 +4,9 @@ import torch
 from torch import Tensor
 
 from ..nn.cache import BlockCache
-from ..nn.frequency import FrequencyWeights
+from ..nn.frequency import FrequencyWeights, KeyWeights
 from ..nn.prediction import PredictionBlock
-from .chunks import CacheRunner, ChunkRunner, batch_items
+from .chunks import CacheRunner, ChunkRunner, batch_items, key_padding
 from .memory import Stage, Workload
 
 
@@ -19,7 +19,7 @@ class PredictionRunner:
         self.chunks = ChunkRunner(device)
         self.caches = CacheRunner(device)
 
-    def _forward(self, rows: Tensor, targets: Tensor, *, weights: FrequencyWeights | None) -> Tensor:
+    def _forward(self, rows: Tensor, targets: Tensor, *, weights: KeyWeights | None) -> Tensor:
         conditioned = self.block.add_context_targets(rows, targets)
         queries = self.block(conditioned, context_rows=targets.shape[-1], weights=weights)
         del conditioned
@@ -31,13 +31,15 @@ class PredictionRunner:
         targets: Tensor,
         *,
         num_classes: int,
+        lengths=None,
         weights: FrequencyWeights | None = None,
     ) -> Tensor:
         leading = tuple(rows.shape[:-2])
 
         def predict(part, section):
             labels = batch_items(targets, leading, section).to(part.device)
-            return self._forward(part, labels, weights=weights)
+            padding = key_padding(lengths, leading, section, targets.shape[-1])
+            return self._forward(part, labels, weights=padding or weights)
 
         query_rows = rows.shape[-2] - targets.shape[-1]
         out = self.chunks.run_indexed(
@@ -80,6 +82,7 @@ class PredictionRunner:
         cache: BlockCache,
         *,
         num_classes: int,
+        lengths=None,
         weights: FrequencyWeights | None = None,
     ) -> Tensor:
         """Score query rows using cached context projections."""
@@ -87,6 +90,18 @@ class PredictionRunner:
             return self.block.head(self.block.query(rows, cache, weights=weights))
 
         context_rows = next(iter(cache.layers.values())).key.shape[-2]
+        if lengths is not None:
+            # Packed caches are already resident. Slice projections and lengths together.
+            def padded(part, section):
+                layers = cache if section is None else cache[section]
+                padding = key_padding(lengths, rows.shape[:-2], section, context_rows)
+                return self.block.head(self.block.query(part, layers, weights=padding))
+
+            workload = Workload(Stage.PREDICTION, rows.shape[-2], self.block.width, context_rows,
+                                output_elements=rows.shape[-2] * self.output_width)
+            out = self.chunks.run_indexed(padded, rows, workload)
+            return out[..., :num_classes] if num_classes else out
+
         out = self.caches.query(
             query, rows, cache,
             Workload(

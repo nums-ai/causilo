@@ -10,7 +10,7 @@ from torch.nn import functional as F
 
 from .cache import BlockCache, KVPair
 from .embeddings import TargetEmbedding
-from .frequency import FrequencyWeights
+from .frequency import KeyWeights
 from .layers.attention import AttentionLayer
 from .layers.normalization import create_norm
 from .model_config import EXPANSION, NUM_QUANTILES, PREDICTION_HEADS, ModelConfig
@@ -37,7 +37,7 @@ class PredictionBlock(nn.Module):
         output[:, :context_rows].add_(embedded_targets)
         return output
 
-    def forward(self, rows: Tensor, *, context_rows: int, weights: FrequencyWeights | None = None) -> Tensor:
+    def forward(self, rows: Tensor, *, context_rows: int, weights: KeyWeights | None = None) -> Tensor:
         """Return query representations after advancing context and query rows."""
         for index in range(len(self.layers) - 1):
             rows = self.layers[index](rows, context_rows=context_rows, weights=weights)
@@ -45,7 +45,7 @@ class PredictionBlock(nn.Module):
         return self.layers[-1](rows[..., context_rows:, :], context, weights=weights)
 
     def build_context(
-        self, rows: Tensor, *, weights: FrequencyWeights | None = None,
+        self, rows: Tensor, *, weights: KeyWeights | None = None,
     ) -> BlockCache:
         """Prepare the K/V from target-enriched context at every prediction layer."""
         cache = BlockCache()
@@ -54,7 +54,7 @@ class PredictionBlock(nn.Module):
         cache.layers[len(self.layers) - 1] = self.layers[-1].prepare(rows, contiguous=True)
         return cache
 
-    def query(self, rows: Tensor, cache: BlockCache | Iterable[KVPair], weights: FrequencyWeights | None = None) -> Tensor:
+    def query(self, rows: Tensor, cache: BlockCache | Iterable[KVPair], weights: KeyWeights | None = None) -> Tensor:
         """Encode query rows with prepared layer contexts."""
         if isinstance(cache, BlockCache):
             layers = cache.layers

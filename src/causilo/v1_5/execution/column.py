@@ -8,7 +8,7 @@ from ..nn.column import ColumnBlock
 from ..nn.ecdf import WeightedECDF, fit_ecdf_context, fit_weighted_ecdf
 from ..nn.embeddings import FeatureEmbedding
 from ..nn.frequency import FrequencyWeights
-from .chunks import CacheRunner, ChunkRunner, batch_items
+from .chunks import CacheRunner, ChunkRunner, batch_items, key_padding
 from .memory import Stage, Workload
 
 
@@ -106,6 +106,7 @@ class ColumnRunner:
         *,
         cache: BlockCache | None,
         weights: FrequencyWeights | None,
+        lengths=None,
     ) -> Tensor:
         rows = features.transpose(1, 2).float()
         block = self.layers[layer_index]
@@ -114,7 +115,13 @@ class ColumnRunner:
         workload = Workload(
             Stage.COLUMN, rows.shape[-2], self.width, context_length, cache_elements=cache_elements,
         )
-        if cache is None:
+        if lengths is not None and cache is None:
+            def gather(part, section):
+                padding = key_padding(lengths, rows.shape[:-2], section, context_rows)
+                return block(part, context_rows, weights=padding)
+
+            output = self.chunks.run_indexed(gather, rows, workload)
+        elif cache is None:
             output = self.chunks.run(
                 lambda part: block(part, context_rows, weights=weights), rows, workload,
             )

@@ -8,7 +8,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from ..cache import KVPair
-from ..frequency import FrequencyWeights
+from ..frequency import KeyPadding, KeyWeights
 from .feedforward import FeedForward
 from .functional import scaled_attention, unit_rms
 from .normalization import create_norm
@@ -72,7 +72,7 @@ class Attention(nn.Module):
         return self._normalized_heads(query), KVPair(self._normalized_heads(key), self._heads(value))
 
     def attend(
-        self, query: Tensor, context: KVPair, weights: FrequencyWeights | None = None,
+        self, query: Tensor, context: KVPair, weights: KeyWeights | None = None,
         *, full_query_count: int | None = None,
     ) -> Tensor:
         """Attend with projected tensors and return (*batch, queries, width)."""
@@ -90,15 +90,18 @@ class Attention(nn.Module):
         values = context.value.reshape(batch_size, *context.value.shape[-3:])
         if self.scaling is not None:
             count = keys.shape[-2] if weights is None else weights
+            if isinstance(weights, KeyPadding):
+                count = weights.lengths
             queries = self.scaling(queries, count)
         result = scaled_attention(queries, keys, values, attn_mask, full_query_count=full_query_count)
         result = result.reshape(query.shape)
         merged = result.transpose(-3, -2).contiguous().view(*batch_shape, query.shape[-2], self.width)
         return self.output(merged)
 
-    def forward(self, query: Tensor, context: Tensor, *, full_query_count: int | None = None) -> Tensor:
+    def forward(self, query: Tensor, context: Tensor, *, full_query_count: int | None = None,
+                padding: KeyPadding | None = None) -> Tensor:
         projected, keys = self.project(query, context)
-        return self.attend(projected, keys, full_query_count=full_query_count)
+        return self.attend(projected, keys, padding, full_query_count=full_query_count)
 
 
 class AttentionLayer(nn.Module):
@@ -119,7 +122,7 @@ class AttentionLayer(nn.Module):
         """Prepare K/V for replay without advancing any query rows."""
         return self.attention.prepare_context(self.attention_norm(context), contiguous=contiguous)
 
-    def query(self, rows: Tensor, context: KVPair, weights: FrequencyWeights | None = None) -> Tensor:
+    def query(self, rows: Tensor, context: KVPair, weights: KeyWeights | None = None) -> Tensor:
         """Apply the residual layer using reusable context K/V."""
         query = self.attention.prepare_query(self.attention_norm(rows))
         update = self.attention.attend(query, context, weights)
@@ -132,7 +135,7 @@ class AttentionLayer(nn.Module):
         context: Tensor | None = None,
         *,
         context_rows: int | None = None,
-        weights: FrequencyWeights | None = None,
+        weights: KeyWeights | None = None,
         separate_kv: bool = False,
     ) -> Tensor:
         query, keys = self._project(rows, context, context_rows, separate_kv=separate_kv)
@@ -146,7 +149,7 @@ class AttentionLayer(nn.Module):
         context: Tensor | None = None,
         *,
         context_rows: int | None = None,
-        weights: FrequencyWeights | None = None,
+        weights: KeyWeights | None = None,
     ) -> tuple[Tensor, KVPair]:
         """Advance rows and return their layer's context K/V."""
         query, keys = self._project(rows, context, context_rows)

@@ -94,10 +94,18 @@ def test_interleaved_shapes_and_class_counts(checkpoint15, mixed_data, monkeypat
     queries = dict.fromkeys(train, q)
     queries.update(columns=q.drop(columns="b"), queries=q.iloc[:-1])
     expected = {k: model.predict_proba_batched({k: v})[k] for k, v in queries.items()}
-    calls = record_forwards(monkeypatch)
+    batches = []
+    original = ModelRunner._encode_rows
+
+    def observe(self, features, *args, **kwargs):
+        batches.append(len(features))
+        return original(self, features, *args, **kwargs)
+
+    monkeypatch.setattr(ModelRunner, "_encode_rows", observe)
     actual = model.predict_proba_batched(queries)
     assert list(actual) == list(queries)
-    assert [shape[0] for shape, _ in calls] == ([] if cache else [2, 1, 1, 1, 1])
+    # Three same-shape tables (including both class counts) and three ragged ones.
+    assert batches == [3, 3]
     for key in train:
         np.testing.assert_allclose(actual[key], expected[key], atol=2e-5, rtol=2e-5)
 

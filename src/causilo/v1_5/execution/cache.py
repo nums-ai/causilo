@@ -80,3 +80,38 @@ class ContextCache:
                 else None
             ),
         )
+
+
+def pack_caches(caches, context_rows, width, num_classes):
+    """Copy resident, unweighted projections into a temporary padded batch."""
+    from ..nn.cache import KVPair
+
+    count = sum(cache.context_shape[0] for cache in caches)
+
+    def combine(values, shape, fill=0):
+        out = values[0].new_full(shape, fill)
+        offset = 0
+        for value in values:
+            section = (slice(offset, offset + len(value)), *(slice(n) for n in value.shape[1:]))
+            out[section].copy_(value)
+            offset += len(value)
+        return out
+
+    def layers(name):
+        blocks = [getattr(cache, name) for cache in caches]
+        result = BlockCache()
+        for index, pair in blocks[0].layers.items():
+            heads, keys, dim = pair.key.shape[-3:]
+            shape = (count, width, heads, keys, dim) if name == "columns" else (count, heads, context_rows, dim)
+            pairs = [block.layers[index] for block in blocks]
+            result.layers[index] = KVPair(
+                combine([p.key for p in pairs], shape), combine([p.value for p in pairs], shape),
+            )
+        return result
+
+    # Sorted, nonfinite suffixes are excluded from the empirical rank denominator.
+    ranks = combine([cache.column_ecdf_context for cache in caches], (count, width, context_rows, 1), torch.inf)
+    return ContextCache(
+        (count, context_rows, width), num_classes, columns=layers("columns"),
+        prediction=layers("prediction"), column_ecdf_context=ranks,
+    )

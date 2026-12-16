@@ -233,3 +233,14 @@ class CacheRunner:
             return operation(part, selected)
 
         return self.chunks.run_indexed(attend, rows, workload)
+
+
+def key_padding(lengths, leading, section, width):
+    """Align one length per member to the current flat column, row or prediction tile."""
+    from ..nn.frequency import KeyPadding
+
+    if lengths is None:
+        return None
+    grid = lengths.view(-1, *([1] * (len(leading) - 1))).expand(leading)
+    selected = batch_items(grid, leading, section)
+    return KeyPadding.prepare(selected, width)

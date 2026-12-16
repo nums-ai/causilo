@@ -23,3 +23,23 @@ class FrequencyWeights:
     def key_bias(self, queries: Tensor) -> Tensor:
         """Broadcast log counts over the leading axes of projected queries."""
         return self.log_counts.to(device=queries.device).expand(*queries.shape[:-3], -1)
+
+
+@dataclass(frozen=True, eq=False)
+class KeyPadding:
+    """Per-item valid prefixes for attention over dense, padded key sequences."""
+
+    lengths: Tensor
+    bias: Tensor
+
+    @classmethod
+    def prepare(cls, lengths: Tensor, width: int):
+        padded = torch.arange(width, device=lengths.device) >= lengths[..., None]
+        bias = torch.zeros_like(padded, dtype=torch.float32).masked_fill_(padded, -torch.inf)
+        return cls(lengths, bias)
+
+    def key_bias(self, queries: Tensor) -> Tensor:
+        return self.bias
+
+
+KeyWeights = FrequencyWeights | KeyPadding

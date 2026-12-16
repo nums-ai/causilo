@@ -1,21 +1,36 @@
-"""Execute compatible uncached 1.5 tables along the ensemble batch axis."""
+"""Run compatible 1.5 tables along the ensemble batch axis."""
 
 from __future__ import annotations
 
 from collections import defaultdict
+from typing import NamedTuple
 
 import numpy as np
 import torch
 
-from ..data.dataset import join_context
+from .cache import cache_sizes
 from .direct import EnsembleRunner, predict_chunks
 from .fit import FitState
 from .memory import available_bytes, estimate_table_workspace_bytes
 from .outputs import member_output
 
 
-def _bucket(state, rows, output_type, levels):
-    if not isinstance(state, FitState) or state.caches is not None or state.dataset.codec is not None:
+class Shape(NamedTuple):
+    context: int
+    width: int
+    rows: int
+
+    @property
+    def cells(self):
+        return (self.context + self.rows) * self.width
+
+
+def _extent(shapes):
+    return Shape(*(max(axis) for axis in zip(*shapes, strict=True)))
+
+
+def _bucket(state, output_type, levels):
+    if not isinstance(state, FitState) or state.dataset.codec is not None:
         return None
     runner, dataset = state.runner, state.dataset
     if (
@@ -24,61 +39,119 @@ def _bucket(state, rows, output_type, levels):
         or runner.device.type not in ("cpu", "cuda")
     ):
         return None
-    # Exact encoded shapes keep the true context length at every attention layer.
+    if state.caches is not None:
+        # Host-offloaded and split caches keep the original streaming/replay path.
+        if len(state.caches) != 1:
+            return None
+        cache = state.caches[0]
+        if cache.column_ecdf_context.device != runner.device or any(
+            tensor.device != runner.device
+            for block in (cache.columns, cache.prediction)
+            for pair in block.layers.values()
+            for tensor in (pair.key, pair.value)
+        ):
+            return None
     return (
-        id(runner.model),
-        runner.device,
-        runner.memory_budget_bytes,
-        dataset.training.shape,
-        rows,
-        dataset.num_classes,
-        len(dataset.ensemble.feature_signs),
-        output_type,
-        None if levels is None else tuple(levels),
+        id(runner.model), runner.device, runner.memory_budget_bytes, state.caches is not None,
+        len(dataset.ensemble.feature_signs), output_type, None if levels is None else tuple(levels),
     )
 
 
-def _capacity(state, rows, output_width):
+def _capacity(state, shape, output_width):
     dataset, runner = state.dataset, state.runner
-    context, width = dataset.training.shape
+    context, width, rows = shape
     members = len(dataset.ensemble.feature_signs)
-    if runner.query_batch_size(dataset, rows, cached=False, output_width=output_width) < rows:
-        return 1
-    limit = runner.member_capacity(context + rows, width)
-    if runner.device.type == "cpu":
-        workspace = estimate_table_workspace_bytes(runner.model, (1, context + rows, width), runner.device)
+    cached = state.caches is not None
+    total = rows if cached else context + rows
+    limit = runner.member_capacity(total, width)
+    if cached or runner.device.type == "cpu":
+        workspace = estimate_table_workspace_bytes(runner.model, (1, total, width), runner.device)
+        if cached:
+            workspace += sum(cache_sizes(runner.model, context, width, runner.device, weighted=False))
         limit = min(limit, runner._working_memory() // workspace)
-    # Leave host room for unsigned views, the packed input and the returned member outputs.
-    host_bytes = 4 * ((context + rows) * (4 * width + 1) + rows * max(output_width, dataset.num_classes))
+    host_bytes = 4 * (total * (4 * width + 1) + rows * max(output_width, runner.model.config.max_classes))
     limit = min(limit, available_bytes(torch.device("cpu")) // host_bytes)
     return max(1, limit // members)
 
 
-def _predict_group(keys, states, queries, plan):
+def _groups(keys, states, shapes, plan):
+    """Keep exact matches together, then combine nearby shapes left over."""
+    by_shape = defaultdict(list)
+    for key in keys:
+        state, shape = states[key], shapes[key]
+        limit = state.runner.query_batch_size(
+            state.dataset, shape.rows, cached=state.caches is not None, output_width=plan.output_width,
+        )
+        if limit < shape.rows:
+            yield [key]
+        else:
+            by_shape[shape].append(key)
+
+    pending = []
+    for shape, same in sorted(by_shape.items()):
+        capacity = _capacity(states[same[0]], shape, plan.output_width)
+        for start in range(0, len(same), capacity):
+            group = same[start:start + capacity]
+            if len(group) > 1 or capacity == 1:
+                yield group
+                continue
+            if pending:
+                sizes = [shapes[k] for k in pending + group]
+                padded = _extent(sizes)
+                # Limit wasted cell work and the quadratic prediction attention cost.
+                if (
+                    2 * padded.cells * len(sizes) > 3 * sum(s.cells for s in sizes)
+                    or 2 * padded.context > 3 * min(s.context for s in sizes)
+                    or len(sizes) > _capacity(states[group[0]], padded, plan.output_width)
+                ):
+                    yield pending
+                    pending = []
+            pending.extend(group)
+    if pending:
+        yield pending
+
+
+def _predict_group(keys, states, queries, shapes, plan):
     first = states[keys[0]]
-    dataset, runner = first.dataset, first.runner
-    members = len(dataset.ensemble.feature_signs)
-    context, width = dataset.training.shape
-    rows = queries[keys[0]][1][0]
-    x = np.empty((len(keys) * members, context + rows, width), dtype=np.float32)
-    y = np.empty((len(x), context), dtype=np.float32)
+    members = len(first.dataset.ensemble.feature_signs)
+    context, width, rows = _extent([shapes[k] for k in keys])
+    cached = first.caches is not None
+    offset = 0 if cached else context
+    # Nonfinite context cells do not participate in ECDF ranks. Zero is a legal
+    # dummy target for both heads. Only true context prefixes can be keys.
+    x = np.full((len(keys) * members, offset + rows, width), np.nan, dtype=np.float32)
+    y = None if cached else np.zeros((len(x), context), dtype=np.float32)
+    lengths, widths, caches = [], [], []
     for index, key in enumerate(keys):
         data = states[key].dataset
         table, layout = queries[key]
+        size = shapes[key]
+        lengths.extend([size.context] * members)
+        widths.extend([size.width] * members)
         section = slice(index * members, (index + 1) * members)
         try:
             query = data.query_table(table, slice(None), layout=layout)
-            inputs = join_context(data.training_table(), query)
-            x[section] = data.signed_views(inputs, slice(None))
-            y[section] = data.targets_for(slice(None))
+            x[section, offset:offset + size.rows, :size.width] = data.signed_views(query, slice(None))
+            if cached:
+                caches.extend(states[key].caches)
+            else:
+                x[section, :size.context, :size.width] = data.signed_views(data.training_table(), slice(None))
+                y[section, :size.context] = data.targets_for(slice(None))
         except (TypeError, ValueError) as exc:
             raise type(exc)(f"Table {key!r}: {exc}") from exc
 
-    host = runner.predict_packed(x, y, num_classes=dataset.num_classes, plan=plan)
+    host = first.runner.predict_packed(
+        x, y, num_classes=max(states[k].dataset.num_classes for k in keys), plan=plan,
+        lengths=lengths, widths=widths, caches=caches,
+    )
     results = {}
     for key, part in zip(keys, np.split(host, len(keys)), strict=True):
+        data = states[key].dataset
+        part = part[:, :shapes[key].rows]
+        if data.num_classes:
+            part = part[..., :data.num_classes]
         try:
-            results[key] = plan.combine(states[key].dataset, part)
+            results[key] = plan.combine(data, part)
         except (TypeError, ValueError) as exc:
             raise type(exc)(f"Table {key!r}: {exc}") from exc
     return results
@@ -87,8 +160,12 @@ def _predict_group(keys, states, queries, plan):
 def predict_groups(states, queries, options, single):
     """Bound each allocation to a group of complete ensembles, preserving query order."""
     buckets = defaultdict(list)
+    shapes = {}
     for key, (_, layout) in queries.items():
-        buckets[_bucket(states[key], layout[0], *options[key])].append(key)
+        signature = _bucket(states[key], *options[key])
+        buckets[signature].append(key)
+        if signature is not None:
+            shapes[key] = Shape(*states[key].dataset.training.shape, layout[0])
     results = {}
     for signature, keys in buckets.items():
         if signature is None or len(keys) == 1:
@@ -97,15 +174,13 @@ def predict_groups(states, queries, options, single):
             continue
         first = states[keys[0]]
         plan = member_output(first.dataset, *options[keys[0]], first.runner.model)
-        capacity = _capacity(first, queries[keys[0]][1][0], plan.output_width)
+        for group in _groups(keys, states, shapes, plan):
+            def dispatch(section):
+                selected = group[section]
+                if len(selected) == 1:
+                    return {selected[0]: single(selected[0])}
+                return _predict_group(selected, states, queries, shapes, plan)
 
-        def dispatch(section):
-            group = keys[section]
-            if len(group) == 1:
-                # The existing runner can shrink members and query chunks independently.
-                return {group[0]: single(group[0])}
-            return _predict_group(group, states, queries, plan)
-
-        for part in predict_chunks(dispatch, rows=len(keys), batch_size=capacity, device=first.runner.device):
-            results.update(part)
+            for part in predict_chunks(dispatch, rows=len(group), batch_size=len(group), device=first.runner.device):
+                results.update(part)
     return {key: results[key] for key in queries}
