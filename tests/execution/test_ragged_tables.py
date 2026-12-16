@@ -55,3 +55,66 @@ def test_ragged_forward(checkpoint15, mixed_data, monkeypatch, task, tiled, cach
         assert calls[0][2] == len(q) + (0 if cache else len(x))
         for k in queries:
             np.testing.assert_allclose(result[k], expected[k], atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("cache", [False, True])
+def test_ragged_oom_preserves_members_and_fitted_state(checkpoint15, mixed_data, monkeypatch, cache):
+    import torch
+
+    x, q = mixed_data
+    y = np.arange(len(x)) % 3
+    train = {str(i): (x.iloc[i:], y[i:]) for i in range(4)}
+    queries = {key: q.iloc[int(key) :] for key in train}
+    model = CausiloClassifier(
+        checkpoint_path=checkpoint15("classification"),
+        n_estimators=2,
+        device="cpu",
+        use_kv_cache=cache,
+    ).fit_batched(train)
+    expected = {k: model.predict_proba_batched({k: v})[k] for k, v in queries.items()}
+    attempts = []
+    original = ModelRunner.predict_padded
+
+    def limited(self, table, targets, **kwargs):
+        attempts.append(kwargs["lengths"][0].tolist())
+        if len(table) > 4:
+            if cache:
+                # A failed temporary group must never alias the fitted projections.
+                kwargs["cache"].prediction.layers[0].key.zero_()
+                kwargs["cache"].column_ecdf_context.zero_()
+            raise torch.cuda.OutOfMemoryError("injected allocation failure")
+        return original(self, table, targets, **kwargs)
+
+    monkeypatch.setattr(ModelRunner, "predict_padded", limited)
+    result = model.predict_proba_batched(queries)
+    lengths = sorted([len(v[0]) for v in train.values()] * 2)
+    assert attempts == [lengths, lengths[:4], lengths[4:]]
+    for k, v in queries.items():
+        np.testing.assert_allclose(result[k], expected[k], atol=2e-5, rtol=2e-5)
+        np.testing.assert_array_equal(model.predict_proba_batched({k: v})[k], expected[k])
+
+
+def test_padding_masks_logits_and_passes_valid_counts(monkeypatch):
+    import torch
+
+    from causilo.v1_5.execution.chunks import key_padding
+    from causilo.v1_5.nn.layers.attention import Attention
+
+    attention = Attention(16, 2, scale_query=True).eval()
+    query = torch.randn(2, 3, 4, 16)
+    context = torch.randn(2, 3, 7, 16)
+    expected = torch.stack([attention(query[i], context[i, :, :n]) for i, n in enumerate([5, 7])])
+    lengths = torch.tensor([5, 7])
+    padding = key_padding(lengths, (2, 3), None, 7)
+    counts = []
+    scale = attention.scaling.forward
+
+    def capture(projected, count):
+        counts.append(count.flatten().tolist())
+        return scale(projected, count)
+
+    monkeypatch.setattr(attention.scaling, "forward", capture)
+    context[0, :, 5:] = 1e4
+    actual = attention(query, context, padding=padding)
+    assert counts == [[5] * 3 + [7] * 3]
+    torch.testing.assert_close(actual, expected)

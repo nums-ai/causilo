@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import math
 
+import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
 from ..cache import KVPair
-from ..frequency import KeyPadding, KeyWeights
+from ..frequency import KeyPadding, KeyPrefixes, KeyWeights
 from .feedforward import FeedForward
 from .functional import scaled_attention, unit_rms
 from .normalization import create_norm
@@ -78,7 +79,7 @@ class Attention(nn.Module):
         """Attend with projected tensors and return (*batch, queries, width)."""
         batch_shape = query.shape[:-3]
         attn_mask = None
-        if weights is not None:
+        if weights is not None and not isinstance(weights, KeyPrefixes):
             context_rows = context.key.shape[-2]
             bias = weights.key_bias(query)
             if bias.shape != (*batch_shape, context_rows):
@@ -90,10 +91,22 @@ class Attention(nn.Module):
         values = context.value.reshape(batch_size, *context.value.shape[-3:])
         if self.scaling is not None:
             count = keys.shape[-2] if weights is None else weights
-            if isinstance(weights, KeyPadding):
+            if isinstance(weights, (KeyPadding, KeyPrefixes)):
                 count = weights.lengths
             queries = self.scaling(queries, count)
-        result = scaled_attention(queries, keys, values, attn_mask, full_query_count=full_query_count)
+        if isinstance(weights, KeyPrefixes):
+            # Masked CUDA SDPA changes FP16 reduction order enough to move predictions.
+            # Keep projection, scaling and output shared, but run unmasked SDPA on
+            # each valid key prefix using the same backend as a standalone table.
+            result = torch.cat([
+                scaled_attention(
+                    queries[section].contiguous(), keys[section, :, :length].contiguous(),
+                    values[section, :, :length].contiguous(), full_query_count=full_query_count,
+                )
+                for section, length in weights.ranges
+            ])
+        else:
+            result = scaled_attention(queries, keys, values, attn_mask, full_query_count=full_query_count)
         result = result.reshape(query.shape)
         merged = result.transpose(-3, -2).contiguous().view(*batch_shape, query.shape[-2], self.width)
         return self.output(merged)

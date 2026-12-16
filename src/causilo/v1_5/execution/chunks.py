@@ -244,3 +244,28 @@ def key_padding(lengths, leading, section, width):
     grid = lengths.view(-1, *([1] * (len(leading) - 1))).expand(leading)
     selected = batch_items(grid, leading, section)
     return KeyPadding.prepare(selected, width)
+
+
+def context_padding(lengths, leading, section, width, device):
+    """Map member prefixes to a flat stage tile without reading lengths back from CUDA."""
+    from ..nn.frequency import KeyPrefixes
+
+    if lengths is None:
+        return None
+    counts, values = lengths
+    if device.type != "cuda":
+        return key_padding(counts, leading, section, width)
+
+    # An item is either one prediction sequence or one column of a member.
+    stride = math.prod(leading[1:])
+    start, stop = (0, math.prod(leading)) if section is None else (section.start, section.stop)
+    flat = counts[:, None].expand(-1, stride).reshape(-1)[start:stop]
+    ranges = []
+    for index in range(start // stride, (stop - 1) // stride + 1):
+        length = values[index]
+        left = max(start, index * stride) - start
+        right = min(stop, (index + 1) * stride) - start
+        if ranges and ranges[-1][1] == length:
+            left = ranges.pop()[0].start
+        ranges.append((slice(left, right), length))
+    return KeyPrefixes(flat, tuple(ranges))

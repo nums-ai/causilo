@@ -42,4 +42,12 @@ class KeyPadding:
         return self.bias
 
 
-KeyWeights = FrequencyWeights | KeyPadding
+@dataclass(frozen=True, eq=False)
+class KeyPrefixes:
+    """Contiguous batch ranges sharing a valid context length."""
+
+    lengths: Tensor
+    ranges: tuple[tuple[slice, int], ...]
+
+
+KeyWeights = FrequencyWeights | KeyPadding | KeyPrefixes

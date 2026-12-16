@@ -487,8 +487,10 @@ class EnsembleRunner:
                 def varying(values):
                     return None if min(values) == max(values) else torch.tensor(values, device=self.device)
 
+                counts = varying(lengths)
+                prefixes = None if counts is None else (counts, tuple(lengths))
                 output = self._model_runner.predict_padded(
-                    table, targets, num_classes=num_classes, lengths=varying(lengths),
+                    table, targets, num_classes=num_classes, lengths=prefixes,
                     widths=varying(widths), cache=cache,
                 )
             if plan.model_output is not None:

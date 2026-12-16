@@ -6,7 +6,7 @@ from torch import Tensor
 from ..nn.cache import BlockCache
 from ..nn.frequency import FrequencyWeights, KeyWeights
 from ..nn.prediction import PredictionBlock
-from .chunks import CacheRunner, ChunkRunner, batch_items, key_padding
+from .chunks import CacheRunner, ChunkRunner, batch_items, context_padding
 from .memory import Stage, Workload
 
 
@@ -38,7 +38,7 @@ class PredictionRunner:
 
         def predict(part, section):
             labels = batch_items(targets, leading, section).to(part.device)
-            padding = key_padding(lengths, leading, section, targets.shape[-1])
+            padding = context_padding(lengths, leading, section, targets.shape[-1], part.device)
             return self._forward(part, labels, weights=padding or weights)
 
         query_rows = rows.shape[-2] - targets.shape[-1]
@@ -94,7 +94,7 @@ class PredictionRunner:
             # Packed caches are already resident. Slice projections and lengths together.
             def padded(part, section):
                 layers = cache if section is None else cache[section]
-                padding = key_padding(lengths, rows.shape[:-2], section, context_rows)
+                padding = context_padding(lengths, rows.shape[:-2], section, context_rows, part.device)
                 return self.block.head(self.block.query(part, layers, weights=padding))
 
             workload = Workload(Stage.PREDICTION, rows.shape[-2], self.block.width, context_rows,

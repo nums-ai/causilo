@@ -8,7 +8,7 @@ from ..nn.column import ColumnBlock
 from ..nn.ecdf import WeightedECDF, fit_ecdf_context, fit_weighted_ecdf
 from ..nn.embeddings import FeatureEmbedding
 from ..nn.frequency import FrequencyWeights
-from .chunks import CacheRunner, ChunkRunner, batch_items, key_padding
+from .chunks import CacheRunner, ChunkRunner, batch_items, context_padding
 from .memory import Stage, Workload
 
 
@@ -117,7 +117,7 @@ class ColumnRunner:
         )
         if lengths is not None and cache is None:
             def gather(part, section):
-                padding = key_padding(lengths, rows.shape[:-2], section, context_rows)
+                padding = context_padding(lengths, rows.shape[:-2], section, context_rows, part.device)
                 return block(part, context_rows, weights=padding)
 
             output = self.chunks.run_indexed(gather, rows, workload)
