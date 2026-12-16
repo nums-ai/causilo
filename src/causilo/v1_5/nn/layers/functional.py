@@ -67,19 +67,22 @@ def _can_use_cls_readout_kernel(
     )
 
 
-def unit_rms(tensor: Tensor) -> Tensor:
-    """Normalize fresh Q/K heads in float32, reusing contiguous FP16 projections on CUDA."""
-    dtype = tensor.dtype
-    if (
+def can_normalize_heads(tensor: Tensor, width: int) -> bool:
+    """Common device and reduction requirements for Triton head normalization."""
+    return (
         HAS_TRITON
         and tensor.is_cuda
         and torch.version.hip is None
         and not torch.is_grad_enabled()
-        and dtype == torch.float16
-        and tensor.ndim >= 3
-        and tensor.shape[-1] in (8, 16, 32, 64, 128)
-        and tensor.numel()
-    ):
+        and width in (8, 16, 32, 64, 128)
+        and tensor.numel() > 0
+    )
+
+
+def unit_rms(tensor: Tensor) -> Tensor:
+    """Normalize fresh Q/K heads in float32, reusing contiguous FP16 projections on CUDA."""
+    dtype = tensor.dtype
+    if tensor.ndim >= 3 and dtype == torch.float16 and can_normalize_heads(tensor, tensor.shape[-1]):
         packed = tensor.transpose(-3, -2)
         if packed.is_contiguous():
             from causilo.v1_5.kernels.triton.head_normalization import normalize_packed_heads_

@@ -9,11 +9,10 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from ...kernels import HAS_TRITON
 from ..cache import KVPair
 from ..frequency import FrequencyWeights
 from .feedforward import FeedForward
-from .functional import scaled_attention, unit_rms
+from .functional import can_normalize_heads, scaled_attention, unit_rms
 from .normalization import create_norm
 from .scaling import QueryScale
 
@@ -46,11 +45,12 @@ class Attention(nn.Module):
         return self._normalized_heads(query)
 
     def _can_interleave(self, rows: Tensor) -> bool:
+        # Limit layout changes to the runner's FP16 autocast path. Explicit .half()
+        # calls outside autocast retain PyTorch's planar projection layout.
         return (
-            HAS_TRITON and rows.is_cuda and torch.version.hip is None
-            and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+            can_normalize_heads(rows, self.width // self.heads)
+            and not torch.compiler.is_compiling()
             and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.float16
-            and self.width // self.heads in (8, 16, 32, 64, 128) and rows.numel() > 0
         )
 
     def _project_kv(self, rows: Tensor, *, layout: Literal["split", "planar", "interleaved"]) -> KVPair:
