@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from ..data.dataset import PreparedDataset
+from ..nn.cache import KVPair
 from .fit import ContextState, FitState, SampledFitState, make_runner, make_sampled_runners
 
 if TYPE_CHECKING:
@@ -38,6 +39,13 @@ class SavedSampledContext:
 
 def _copy_cache_to_cpu(value):
     """Copy cache tensors to CPU without sharing storage with the live cache."""
+    if isinstance(value, KVPair) and value.key.is_cuda:
+        packed = value._interleaved_projection()
+        if packed is not None:
+            # Transfer the dense pair once, then let the tensor copies below give
+            # K and V separate storage. Pickle writes the full storage of each view.
+            key, val = packed.detach().cpu().unbind(-3)
+            value = KVPair(key.transpose(-3, -2), val.transpose(-3, -2))
     if isinstance(value, torch.Tensor):
         return value.detach().to(device="cpu", copy=True)
     if is_dataclass(value) and not isinstance(value, type):

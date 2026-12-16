@@ -9,6 +9,7 @@ from causilo.v1_5.execution import memory, transfers
 from causilo.v1_5.execution.memory import Stage, Workload
 from causilo.v1_5.execution.predictor import PredictionRunner
 from causilo.v1_5.execution.recompute import RecomputeRunner
+from causilo.v1_5.execution.serialization import _copy_cache_to_cpu
 from causilo.v1_5.nn.cache import BlockCache, KVPair
 from causilo.v1_5.nn.model_config import ModelConfig
 from causilo.v1_5.nn.prediction import PredictionBlock
@@ -51,8 +52,28 @@ def test_only_complete_interleaved_pairs_share_a_transfer():
 @torch.inference_mode()
 def test_interleaved_transfer_ignores_singleton_batch_stride():
     packed = torch.randn(1, 19, 2, 8, 16)
-    key, value = (part.transpose(-3, -2).reshape(1, 8, 19, 16) for part in packed.unbind(-3))
+    key, value = (part.transpose(-3, -2).squeeze(0).unsqueeze(0) for part in packed.unbind(-3))
+    assert key.stride(0) == value.stride(0) != packed.stride(0)
     assert KVPair(key, value)._interleaved_projection().is_set_to(packed)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda)])
+def test_export_interleaved_cache_owns_compact_cpu_storage(device):
+    packed = torch.randn(1, 19, 2, 8, 16, device=device, requires_grad=True)
+    pair = KVPair(*(part.transpose(-3, -2) for part in packed.unbind(-3)))
+    if device == "cuda":
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        before = torch.cuda.memory_allocated()
+    saved = _copy_cache_to_cpu(BlockCache({0: pair})).layers[0]
+    if device == "cuda":
+        assert torch.cuda.max_memory_allocated() == before
+    for actual, original in ((saved.key, pair.key), (saved.value, pair.value)):
+        assert actual.device.type == "cpu" and not actual.requires_grad
+        assert actual.untyped_storage().nbytes() == actual.nbytes
+        assert actual.transpose(-3, -2).is_contiguous()
+        torch.testing.assert_close(actual, original.detach().cpu(), rtol=0, atol=0)
+        assert actual.data_ptr() != original.data_ptr()
 
 
 @cuda

@@ -26,6 +26,7 @@ class KVPair:
             if packed is not None:
                 # Copy the dense allocation once. Packing either gapped view on CUDA
                 # would require an additional device tensor during offload.
+                # The packed and planar copies briefly coexist on the host for one layer.
                 key, value = packed.cpu().movedim(-3, 0).contiguous().unbind(0)
                 return KVPair(key.transpose(-3, -2), value.transpose(-3, -2))
         return KVPair(
