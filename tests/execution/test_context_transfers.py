@@ -43,6 +43,9 @@ def test_only_complete_interleaved_pairs_share_a_transfer():
     key, value = (x.transpose(-3, -2) for x in packed.unbind(-3))
     pair = KVPair(key, value)
     assert pair._interleaved_projection().is_set_to(packed)
+    restored = KVPair.from_transfer(pair.transfer_tensors())
+    assert restored.key.is_set_to(key) and restored.value.is_set_to(value)
+    assert len(pair[1:].transfer_tensors()) == 2
     assert pair[1:]._interleaved_projection() is None
     assert KVPair(key, value.clone())._interleaved_projection() is None
     assert KVPair(value, key)._interleaved_projection() is None
@@ -96,8 +99,11 @@ def test_interleaved_cache_offload_and_streaming_match_resident_predictions(monk
     before = torch.cuda.memory_allocated(device)
     host = cache.to("cpu")
     assert torch.cuda.max_memory_allocated(device) == before
-    for pair in host.layers.values():
-        assert pair.key.stride(-2) == pair.value.stride(-2) == config.prediction_width
+    for moved in (host, host.to(device)):
+        for pair in moved.layers.values():
+            assert pair._interleaved_projection() is not None
+        actual = runner.predict_cached(query, moved, num_classes=0)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     monkeypatch.setattr(transfers, "_MIN_LAYER_BYTES", 1)
     original = runner.block.query
 
@@ -196,6 +202,26 @@ def test_cuda_host_copies_own_storage_and_fallback(monkeypatch):
 
 
 @cuda
+@pytest.mark.parametrize("pinned", [False, True])
+@torch.inference_mode()
+def test_packed_host_copy_uses_one_buffer(monkeypatch, pinned):
+    device = torch.device("cuda", 0)
+    monkeypatch.setattr(transfers, "_MIN_LAYER_BYTES", 1)
+    if not pinned:
+        monkeypatch.setattr(transfers, "host_available_bytes", lambda: 1)
+    packed = torch.randn(2, 19, 2, 8, 16, device=device, dtype=torch.float16)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    with transfers.host_cache_copies(device, packed.nbytes) as copy:
+        pair = copy(KVPair.from_transfer((packed,)))
+    assert torch.cuda.max_memory_allocated() == before
+    host = pair._interleaved_projection()
+    assert host is not None and host.is_pinned() == pinned
+    torch.testing.assert_close(host, packed.cpu(), atol=0, rtol=0)
+
+
+@cuda
 @torch.inference_mode()
 def test_cuda_host_copy_propagates_unrelated_errors(monkeypatch):
     source = _pair("cuda", 7)
@@ -213,11 +239,17 @@ def test_cuda_host_copy_propagates_unrelated_errors(monkeypatch):
 @cuda
 @torch.inference_mode()
 @pytest.mark.parametrize("pinned", [False, True])
-def test_cuda_alternating_layers_on_caller_stream_are_exact(monkeypatch, pinned):
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_cuda_alternating_layers_on_caller_stream_are_exact(monkeypatch, pinned, interleaved):
     device = torch.device("cuda", 0)
     monkeypatch.setattr(transfers, "_MIN_LAYER_BYTES", 1)
     saved = [_pair("cpu", i, transposed=True) for i in range(5)]
-    if pinned:
+    if interleaved:
+        saved = [
+            KVPair.from_transfer((torch.randn(2, 7, 2, 3, 8, dtype=torch.float16, pin_memory=pinned),))
+            for _ in range(5)
+        ]
+    elif pinned:
         saved = [KVPair(p.key.pin_memory(), p.value.pin_memory()) for p in saved]
     cache = BlockCache(dict(enumerate(saved)))
     rows = torch.zeros((2, 4, 8), device=device)
@@ -230,14 +262,24 @@ def test_cuda_alternating_layers_on_caller_stream_are_exact(monkeypatch, pinned)
             result = []
             pointers = []
             for layer in layers:
+                assert (layer._interleaved_projection() is not None) == interleaved
                 pointers.append(layer.key.data_ptr())
                 result.append((layer.key + layer.value).clone())
     caller.synchronize()
-    assert len(set(pointers)) == 2
+    assert len(set(pointers)) == 2 and pointers[2:] == pointers[:-2]
     for output, source in zip(result, saved, strict=True):
         torch.testing.assert_close(output.cpu(), source.key + source.value, rtol=0, atol=0, check_stride=True)
     monkeypatch.setattr(transfers, "execution_budget", lambda device: 1)
     assert not transfers.streamable_layers(cache, rows, work, device)
+
+
+def test_mixed_storage_with_matching_strides_skips_streaming():
+    packed = torch.randn(2, 7, 2, 3, 8)
+    pair = KVPair.from_transfer((packed,))
+    other = KVPair.from_transfer((packed.clone(),))
+    cache = BlockCache({0: pair, 1: KVPair(pair.key, other.value)})
+    with transfers.device_cache_layers(cache, torch.device("cuda", 0)) as layers:
+        assert layers is None
 
 
 @cuda

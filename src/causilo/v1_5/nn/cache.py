@@ -21,18 +21,22 @@ class KVPair:
 
     def to(self, device) -> KVPair:
         """Move this pair to the requested device."""
-        if self.key.is_cuda and torch.device(device).type == "cpu":
-            packed = self._interleaved_projection()
-            if packed is not None:
-                # Copy the dense allocation once. Packing either gapped view on CUDA
-                # would require an additional device tensor during offload.
-                # The packed and planar copies briefly coexist on the host for one layer.
-                key, value = packed.cpu().movedim(-3, 0).contiguous().unbind(0)
-                return KVPair(key.transpose(-3, -2), value.transpose(-3, -2))
-        return KVPair(
-            key=self.key.to(device),
-            value=self.value.to(device),
-        )
+        if self.key.device.type != torch.device(device).type:
+            return KVPair.from_transfer(tuple(t.to(device) for t in self.transfer_tensors()))
+        return KVPair(self.key.to(device), self.value.to(device))
+
+    def transfer_tensors(self) -> tuple[Tensor, ...]:
+        """Copy a complete packed projection once, or transfer K and V independently."""
+        packed = self._interleaved_projection()
+        return (packed,) if packed is not None else (self.key, self.value)
+
+    @classmethod
+    def from_transfer(cls, tensors: tuple[Tensor, ...]) -> KVPair:
+        """Expose attention heads as views of the destination buffer(s)."""
+        if len(tensors) == 2:
+            return cls(*tensors)
+        key, value = tensors[0].unbind(-3)
+        return cls(key.transpose(-3, -2), value.transpose(-3, -2))
 
     def _interleaved_projection(self) -> Tensor | None:
         """Recover a complete (..., rows, 2, heads, width) projection without copying."""
