@@ -227,9 +227,9 @@ class CacheRunner:
                 return operation(part, cache.to(self.device))
             selected = BlockCache({
                 index: KVPair(
-                    batch_items(pair.key, leading, section).to(self.device),
-                    batch_items(pair.value, leading, section).to(self.device),
-                )
+                    batch_items(pair.key, leading, section),
+                    batch_items(pair.value, leading, section),
+                ).to(self.device)
                 for index, pair in cache.layers.items()
             })
             return operation(part, selected)

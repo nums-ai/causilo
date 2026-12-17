@@ -6,6 +6,7 @@ import torch
 
 from causilo import CausiloRegressor
 from causilo.v1_5.execution import memory, transfers
+from causilo.v1_5.execution.chunks import ChunkPlan
 from causilo.v1_5.execution.memory import Stage, Workload
 from causilo.v1_5.execution.predictor import PredictionRunner
 from causilo.v1_5.execution.recompute import RecomputeRunner
@@ -38,15 +39,17 @@ def test_cpu_copy_preserves_views_and_avoids_cuda(monkeypatch):
 
 
 @torch.inference_mode()
-def test_only_complete_interleaved_pairs_share_a_transfer():
+def test_contiguous_interleaved_pairs_share_a_transfer():
     packed = torch.randn(2, 3, 11, 2, 4, 8)
     key, value = (x.transpose(-3, -2) for x in packed.unbind(-3))
     pair = KVPair(key, value)
     assert pair._interleaved_projection().is_set_to(packed)
     restored = KVPair.from_transfer(pair.transfer_tensors())
     assert restored.key.is_set_to(key) and restored.value.is_set_to(value)
-    assert len(pair[1:].transfer_tensors()) == 2
-    assert pair[1:]._interleaved_projection() is None
+    (sliced,) = pair[1:].transfer_tensors()
+    assert sliced.is_set_to(packed[1:])
+    assert len(pair[:, 1:].transfer_tensors()) == 2
+    assert KVPair(pair[1:].key, pair[:1].value)._interleaved_projection() is None
     assert KVPair(key, value.clone())._interleaved_projection() is None
     assert KVPair(value, key)._interleaved_projection() is None
     assert KVPair(key, key)._interleaved_projection() is None
@@ -113,6 +116,38 @@ def test_interleaved_cache_offload_and_streaming_match_resident_predictions(monk
 
     monkeypatch.setattr(runner.block, "query", check_stream)
     actual = runner.predict_cached(query, host, num_classes=0)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@cuda
+@torch.inference_mode()
+def test_chunked_prediction_uploads_only_the_selected_packed_members(monkeypatch):
+    pytest.importorskip("triton")
+    if torch.version.hip is not None:
+        pytest.skip("Requires NVIDIA CUDA")
+    device = torch.device("cuda", 0)
+    config = ModelConfig(width=32, column_depth=1, prediction_depth=3, max_classes=0)
+    runner = PredictionRunner(PredictionBlock(config).to(device).eval(), device)
+    context = torch.randn(5, 127, config.prediction_width, device=device)
+    query = torch.randn(5, 33, config.prediction_width, device=device)
+    cache = runner.build_cache(context, torch.randn(5, 127, device=device))
+    host = cache.to("cpu")
+    monkeypatch.setattr(ChunkPlan, "choose", lambda items, _, device: ChunkPlan(items, 2, device, True))
+    expected = runner.predict_cached(query, cache, num_classes=0)
+    original = runner.block.query
+    chunks = []
+
+    def check_uploaded_layers(rows, selected, **kwargs):
+        chunks.append(rows.shape[0])
+        for pair in selected.layers.values():
+            (packed,) = pair.transfer_tensors()
+            assert packed.is_cuda and packed.shape[0] == rows.shape[0]
+            assert packed.storage_offset() == 0 and packed.untyped_storage().nbytes() == packed.nbytes
+        return original(rows, selected, **kwargs)
+
+    monkeypatch.setattr(runner.block, "query", check_uploaded_layers)
+    actual = runner.predict_cached(query, host, num_classes=0)
+    assert chunks == [2, 2, 1]
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
