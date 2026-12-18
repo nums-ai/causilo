@@ -3,7 +3,10 @@
 import copy
 import io
 import pickle
+import subprocess
+import sys
 from dataclasses import fields, is_dataclass
+from pathlib import Path
 
 import joblib
 import numpy as np
@@ -13,13 +16,14 @@ import torch
 from sklearn.base import clone
 from sklearn.exceptions import NotFittedError
 
-from causilo import CausiloClassifier, CausiloRegressor, checkpoints
-from causilo.execution.runner import ModelRunner
+from causilo import CausiloClassifier, CausiloRegressor
+from causilo.v1_0 import checkpoints
+from causilo.v1_0.execution.runner import ModelRunner
 
 
 @pytest.fixture
 def small_checkpoint(monkeypatch, make_batch_model):
-    monkeypatch.setattr(checkpoints, "load_pretrained_model", lambda task: make_batch_model(task))
+    monkeypatch.setattr(checkpoints, "load_hosted_model", lambda task: make_batch_model(task))
 
 
 def data():
@@ -55,7 +59,9 @@ def public_prediction(model, query, output):
     return model.predict(query, output_type=output)
 
 
-@pytest.mark.parametrize("device", ["cpu", "mps", "cuda"])
+@pytest.mark.parametrize("version,device", [
+    ("1.0", "cpu"), ("1.0", "mps"), ("1.0", "cuda"), ("1.5", "cpu"),
+])
 @pytest.mark.parametrize("task,output", [
     ("classification", "probability"), ("classification", "logits"),
     ("regression", "mean"), ("regression", "median"),
@@ -63,7 +69,7 @@ def public_prediction(model, query, output):
 @pytest.mark.parametrize("cache,retain", [(False, True), (False, False), (True, True), (True, False)])
 @pytest.mark.parametrize("weighted", [False, True])
 def test_prediction_gradient_and_fitted_state(
-    small_checkpoint, device, task, output, cache, retain, weighted,
+    small_checkpoint, checkpoint15, version, device, task, output, cache, retain, weighted,
 ):
     if device == "mps" and not torch.backends.mps.is_available():
         pytest.skip("MPS unavailable")
@@ -71,7 +77,11 @@ def test_prediction_gradient_and_fitted_state(
         pytest.skip("CUDA unavailable")
     context, query, counts, targets = data()
     kind = CausiloClassifier if task == "classification" else CausiloRegressor
-    model = kind(n_estimators=1, device=device, use_kv_cache=cache, retain_preprocessing=retain).fit(
+    path = checkpoint15(task) if version == "1.5" else None
+    model = kind(
+        model_version=version, checkpoint_path=path, n_estimators=1, device=device,
+        use_kv_cache=cache, retain_preprocessing=retain,
+    ).fit(
         context, targets[task], sample_count=counts if weighted else None,
     )
     expected = public_prediction(model, query, output)
@@ -92,7 +102,7 @@ def test_prediction_gradient_and_fitted_state(
     result, prepared = forward(x, return_preprocessed=True)
     assert result.device.type == "cpu"
     assert prepared.shape == (3, 4)
-    assert forward.retained_features_ == (0, 1, 2, 3)
+    assert sorted(forward.retained_features_) == [0, 1, 2, 3]
     np.testing.assert_allclose(result.detach().numpy(), expected, atol=3e-6, rtol=3e-6)
     selected = result[:, 0] if result.ndim == 2 else result
     gradient, normalized_gradient = torch.autograd.grad(selected.sum(), (x, prepared), retain_graph=True)
@@ -107,6 +117,8 @@ def test_prediction_gradient_and_fitted_state(
         minus = public_prediction(model, query - shift, output)
         delta = (plus - minus) / (2 * step)
         finite_difference[:, column] = delta[:, 0] if delta.ndim == 2 else delta
+    # A loose absolute tolerance alone would also accept all-zero gradients for small heads.
+    assert np.linalg.norm(gradient.numpy() - finite_difference) < 0.12 * np.linalg.norm(finite_difference)
     np.testing.assert_allclose(gradient.numpy(), finite_difference, atol=3e-4, rtol=.03)
     selected.sum().backward()
     torch.testing.assert_close(x.grad, gradient)
@@ -125,15 +137,28 @@ def test_prediction_gradient_and_fitted_state(
     np.testing.assert_array_equal(public_prediction(model, query, output), expected)
 
 
-def fitted_classifier():
+@pytest.fixture(params=["1.0", "1.5"])
+def cpu_model(request, small_checkpoint, checkpoint15):
+    """Exercise the same public contracts with both fitted layouts."""
+    def make(kind, *, n_estimators=1, **options):
+        task = "classification" if kind is CausiloClassifier else "regression"
+        path = checkpoint15(task) if request.param == "1.5" else None
+        return kind(
+            model_version=request.param, checkpoint_path=path, device="cpu",
+            n_estimators=n_estimators, **options,
+        )
+    return make
+
+
+def fitted_classifier(cpu_model):
     context, query, _, targets = data()
-    return CausiloClassifier(n_estimators=1, device="cpu").fit(context, targets["classification"]), query
+    return cpu_model(CausiloClassifier).fit(context, targets["classification"]), query
 
 
-def test_names_composed_inputs_and_outer_inference_mode(small_checkpoint):
+def test_names_composed_inputs_and_outer_inference_mode(cpu_model):
     context, query, _, targets = data()
     names = ("a", "b", "c", "d", "constant")
-    model = CausiloClassifier(n_estimators=1, device="cpu").fit(
+    model = cpu_model(CausiloClassifier).fit(
         pd.DataFrame(context, columns=names), targets["classification"],
     )
     with torch.inference_mode():
@@ -159,7 +184,7 @@ def test_float32_queries_on_model_device(small_checkpoint, device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")
     context, query, counts, targets = data()
-    model = CausiloRegressor(n_estimators=1, device=device, use_kv_cache=True).fit(
+    model = CausiloRegressor(model_version="1.0", n_estimators=1, device=device, use_kv_cache=True).fit(
         context, targets["regression"], sample_count=counts,
     )
     forward = model.differentiable_predictor()
@@ -178,7 +203,10 @@ def test_float32_queries_on_model_device(small_checkpoint, device):
 
 
 def test_failed_forward_restores_parameter_identity_and_grad_flags(small_checkpoint, monkeypatch):
-    model, query = fitted_classifier()
+    context, query, _, targets = data()
+    model = CausiloClassifier(model_version="1.0", n_estimators=1, device="cpu").fit(
+        context, targets["classification"],
+    )
     parameters = list(model._engine.model.parameters())
     parameters[0].requires_grad_(False)
     flags = [parameter.requires_grad for parameter in parameters]
@@ -202,16 +230,16 @@ def test_failed_forward_restores_parameter_identity_and_grad_flags(small_checkpo
     torch.ones(0, 5), torch.ones(2, 4), torch.full((2, 5), float("nan")),
     torch.full((2, 5), float("inf")), torch.ones(2, 5).to_sparse(),
 ])
-def test_invalid_queries_fail_before_cache_build(small_checkpoint, bad, monkeypatch):
-    model, _ = fitted_classifier()
+def test_invalid_queries_fail_before_cache_build(cpu_model, bad, monkeypatch):
+    model, _ = fitted_classifier(cpu_model)
     forward = model.differentiable_predictor()
     monkeypatch.setattr(forward, "prepare", lambda: pytest.fail("Prepared invalid query"))
     with pytest.raises((TypeError, ValueError)):
         forward(bad)
 
 
-def test_inference_query_and_serialization_rejected(small_checkpoint):
-    model, query = fitted_classifier()
+def test_inference_query_and_serialization_rejected(cpu_model):
+    model, query = fitted_classifier(cpu_model)
     forward = model.differentiable_predictor()
     with torch.inference_mode():
         x = torch.tensor(query)
@@ -221,11 +249,11 @@ def test_inference_query_and_serialization_rejected(small_checkpoint):
         pickle.dumps(forward)
 
 
-def test_missing_training_values_and_fit_under_inference_mode(small_checkpoint):
+def test_missing_training_values_and_fit_under_inference_mode(cpu_model):
     context, query, counts, targets = data()
     context[1, 0] = np.nan
     with torch.inference_mode():
-        model = CausiloRegressor(n_estimators=1, device="cpu", use_kv_cache=True).fit(
+        model = cpu_model(CausiloRegressor, use_kv_cache=True).fit(
             context, targets["regression"], sample_count=counts,
         )
         forward = model.differentiable_predictor()
@@ -237,10 +265,10 @@ def test_missing_training_values_and_fit_under_inference_mode(small_checkpoint):
 
 
 @pytest.mark.parametrize("classes", [1, 2, 10])
-def test_class_output_shape_and_query_independence(small_checkpoint, classes):
+def test_class_output_shape_and_query_independence(cpu_model, classes):
     context, query, counts, _ = data()
     labels = np.arange(len(context)) % classes
-    model = CausiloClassifier(n_estimators=1, device="cpu").fit(context, labels, sample_count=counts)
+    model = cpu_model(CausiloClassifier).fit(context, labels, sample_count=counts)
     x = torch.tensor(query, dtype=torch.float64, requires_grad=True)
     probabilities = model.differentiable_predictor()(x)
     assert probabilities.shape == (len(query), classes)
@@ -258,17 +286,17 @@ def test_class_output_shape_and_query_independence(small_checkpoint, classes):
         assert torch.count_nonzero(gradients) == 0
 
 
-def test_unfitted_unsupported_and_refit_contracts(small_checkpoint):
+def test_unfitted_unsupported_and_refit_contracts(cpu_model):
     with pytest.raises(NotFittedError):
         CausiloClassifier().differentiable_predictor()
     context, query, _, targets = data()
     for kind, task in [(CausiloClassifier, "classification"), (CausiloRegressor, "regression")]:
-        model = kind(n_estimators=2, device="cpu").fit(context, targets[task])
+        model = cpu_model(kind, n_estimators=2).fit(context, targets[task])
         state = model._engine.state
         with pytest.raises(NotImplementedError, match="n_estimators=1"):
             model.differentiable_predictor()
         assert model._engine.state is state
-    model, query = fitted_classifier()
+    model, query = fitted_classifier(cpu_model)
     forward = model.differentiable_predictor()
     with pytest.raises(ValueError, match="output_type"):
         model.differentiable_predictor(output_type="labels")
@@ -285,9 +313,9 @@ def test_unfitted_unsupported_and_refit_contracts(small_checkpoint):
 ])
 @pytest.mark.parametrize("cache", [False, True])
 @pytest.mark.parametrize("serializer", [pickle, joblib], ids=["pickle", "joblib"])
-def test_differentiation_preserves_estimator_serialization(small_checkpoint, kind, task, cache, serializer):
+def test_differentiation_preserves_estimator_serialization(cpu_model, kind, task, cache, serializer):
     context, query, counts, targets = data()
-    model = kind(n_estimators=1, device="cpu", use_kv_cache=cache, retain_preprocessing=False).fit(
+    model = cpu_model(kind, use_kv_cache=cache, retain_preprocessing=False).fit(
         context, targets[task], sample_count=counts,
     )
     parameters, attributes = model.get_params(), set(vars(model))
@@ -314,9 +342,9 @@ def test_differentiation_preserves_estimator_serialization(small_checkpoint, kin
 @pytest.mark.parametrize("kind,task", [
     (CausiloClassifier, "classification"), (CausiloRegressor, "regression"),
 ])
-def test_fitted_options_are_preserved_until_refit(small_checkpoint, kind, task):
+def test_fitted_options_are_preserved_until_refit(cpu_model, kind, task):
     context, query, _, targets = data()
-    model = kind(n_estimators=1, device="cpu").fit(context, targets[task])
+    model = cpu_model(kind).fit(context, targets[task])
     x = torch.tensor(query, dtype=torch.float64, requires_grad=True)
     forward = model.differentiable_predictor()
     expected = forward(x)
@@ -335,20 +363,20 @@ def test_fitted_options_are_preserved_until_refit(small_checkpoint, kind, task):
 
 
 @pytest.mark.parametrize("categorical", [False, True])
-def test_categorical_and_ecoc_are_explicitly_unsupported(small_checkpoint, categorical):
+def test_categorical_and_ecoc_are_explicitly_unsupported(cpu_model, categorical):
     context, _, _, targets = data()
     table = pd.DataFrame(context)
     if categorical:
         table[0] = ["a", "b"] * 7
     y = targets["classification"] if categorical else np.arange(14)
-    model = CausiloClassifier(n_estimators=1, device="cpu").fit(table, y)
+    model = cpu_model(CausiloClassifier).fit(table, y)
     with pytest.raises(NotImplementedError, match="Categorical" if categorical else "ECOC"):
         model.differentiable_predictor()
 
 
 @pytest.mark.parametrize("mutation", ["replace", "inplace", "train", "failed_refit"])
-def test_stale_predictor_is_rejected(small_checkpoint, mutation):
-    model, query = fitted_classifier()
+def test_stale_predictor_is_rejected(cpu_model, mutation):
+    model, query = fitted_classifier(cpu_model)
     forward = model.differentiable_predictor()
     forward.prepare()
     if mutation == "replace":
@@ -365,20 +393,113 @@ def test_stale_predictor_is_rejected(small_checkpoint, mutation):
         forward(torch.tensor(query))
 
 
-@pytest.mark.pretrained
-@pytest.mark.parametrize("device", ["cpu", "mps"])
+def test_overlapping_predictors_do_not_replace_fitted_weights(cpu_model):
+    context, query, _, targets = data()
+    model = cpu_model(CausiloRegressor).fit(context, targets["regression"])
+    first = model.differentiable_predictor()
+    second = model.differentiable_predictor()
+    x = torch.tensor(query, requires_grad=True)
+    # Check from inside the first forward, when a temporary parameter swap would be visible.
+    with first._query.register_forward_pre_hook(lambda *_: second.check_fitted()):
+        result = first(x)
+    torch.testing.assert_close(result, second(x))
+
+
 @pytest.mark.parametrize("cache", [False, True])
 @pytest.mark.parametrize("task,output", [
     ("classification", "probability"), ("classification", "logits"),
     ("regression", "mean"), ("regression", "median"),
 ])
-def test_pretrained_prediction_and_gradient(batch_runtime, task, output, cache, device):
+def test_15_ignores_outer_cpu_autocast(checkpoint15, cache, task, output):
+    context, query, _, targets = data()
+    kind = CausiloClassifier if task == "classification" else CausiloRegressor
+    model = kind(
+        checkpoint_path=checkpoint15(task), n_estimators=1, device="cpu", use_kv_cache=cache,
+    ).fit(context, targets[task])
+    predict = model.differentiable_predictor(output_type=output)
+    x = torch.tensor(query, requires_grad=True)
+    expected = predict(x)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        actual = predict(x)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    (reference,) = torch.autograd.grad(expected.reshape(-1)[0], x)
+    (gradient,) = torch.autograd.grad(actual.reshape(-1)[0], x)
+    torch.testing.assert_close(gradient, reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("cache", [False, True])
+def test_15_finite_queries_can_overflow_during_standardization(checkpoint15, cache):
+    context, query, _, targets = data()
+    context[:, 0] *= 1e-9
+    query[:, 0] = [1e308, -1e308, 1e-9]
+    model = CausiloRegressor(
+        checkpoint_path=checkpoint15("regression"), n_estimators=1, device="cpu", use_kv_cache=cache,
+    ).fit(context, targets["regression"])
+    x = torch.tensor(query, requires_grad=True)
+    result = model.differentiable_predictor()(x)
+    np.testing.assert_allclose(result.detach().numpy(), model.predict(query), rtol=3e-6, atol=3e-6)
+    assert torch.isfinite(torch.autograd.grad(result.sum(), x)[0]).all()
+
+
+
+def test_only_load_differentiation_on_request(checkpoint15):
+    # A new interpreter isolates this assertion from other tests' imports.
+    code = """
+import sys
+from causilo import CausiloRegressor
+
+model = CausiloRegressor(checkpoint_path=sys.argv[1], mode="light", device="cpu")
+model.fit([[1.], [2.], [3.]], [0., 1., 2.])
+model.predict([[2.5]])
+assert not any(m.startswith("causilo.") and m.endswith(".differentiable") for m in sys.modules)
+model.differentiable_predictor()
+assert "causilo.v1_5.differentiable" in sys.modules
+assert "causilo.v1_0.differentiable" not in sys.modules
+"""
+    src = Path(__file__).resolve().parents[1] / "src"
+    subprocess.run([sys.executable, "-c", code, checkpoint15("regression")], cwd=src, check=True)
+
+
+def test_15_rejects_independently_sampled_members(checkpoint15):
+    context, _, _, targets = data()
+    model = CausiloRegressor(
+        checkpoint_path=checkpoint15("regression"), n_estimators=2, max_context=7, device="cpu",
+    ).fit(context, targets["regression"])
+    with pytest.raises(NotImplementedError, match="one context"):
+        model.differentiable_predictor()
+
+
+def test_15_duplicate_columns_follow_query_order(checkpoint15):
+    context, query, _, targets = data()
+    context[:, 1] = context[:, 0]
+    model = CausiloRegressor(
+        checkpoint_path=checkpoint15("regression"), mode="light", max_context=9, device="cpu",
+    ).fit(context, targets["regression"])
+    predict = model.differentiable_predictor()
+    x = torch.tensor(query, requires_grad=True)
+    y = predict(x)
+    np.testing.assert_allclose(y.detach().numpy(), model.predict(query), atol=3e-6, rtol=3e-6)
+    (gradient,) = torch.autograd.grad(y.sum(), x)
+    swapped = x[:, [1, 0, 2, 3, 4]]
+    other = predict(swapped)
+    torch.testing.assert_close(other, y)
+    torch.testing.assert_close(torch.autograd.grad(other.sum(), x)[0], gradient)
+
+
+@pytest.mark.pretrained
+@pytest.mark.parametrize("version,device", [("1.0", "cpu"), ("1.0", "mps"), ("1.5", "cpu")])
+@pytest.mark.parametrize("cache", [False, True])
+@pytest.mark.parametrize("task,output", [
+    ("classification", "probability"), ("classification", "logits"),
+    ("regression", "mean"), ("regression", "median"),
+])
+def test_pretrained_prediction_and_gradient(batch_runtime, task, output, cache, version, device):
     """Opt-in smoke test with the official pinned checkpoint and synthetic data."""
     if device == "mps" and not torch.backends.mps.is_available():
         pytest.skip("MPS unavailable")
     context, query, counts, targets = data()
     kind = CausiloClassifier if task == "classification" else CausiloRegressor
-    model = kind(n_estimators=1, device=device, use_kv_cache=cache).fit(
+    model = kind(model_version=version, n_estimators=1, device=device, use_kv_cache=cache).fit(
         context, targets[task], sample_count=counts,
     )
     x = torch.tensor(query[:1], dtype=torch.float64, requires_grad=True)
@@ -405,7 +526,7 @@ def test_pretrained_gradients_integrate_to_prediction_changes(batch_runtime):
     """Check curved probability paths without assuming a constant local slope."""
     rng = np.random.default_rng(124)
     context, query = rng.normal(size=(24, 3)), rng.normal(size=(3, 3))
-    model = CausiloClassifier(n_estimators=1, device="cpu", use_kv_cache=True).fit(
+    model = CausiloClassifier(model_version="1.0", n_estimators=1, device="cpu", use_kv_cache=True).fit(
         context, np.arange(24) % 3, sample_count=np.array([0, 20, 2, 1, 5, 1] * 4),
     )
     forward = model.differentiable_predictor()
