@@ -7,17 +7,24 @@ import torch
 from causilo import CausiloRegressor
 from causilo.v1_5.data.target import TargetPreprocessor
 from causilo.v1_5.execution import prediction
-from causilo.v1_5.execution.device_mean import trimmed_mean_reducer
+from causilo.v1_5.execution.device_mean import _supports_trimmed_mean, trimmed_mean_reducer
 from causilo.v1_5.execution.direct import ReducedMean, _host_output
 from causilo.v1_5.execution.outputs import trimmed_member_quantiles, trimmed_regression_predictions
 from causilo.v1_5.kernels import HAS_TRITON
 
 
+@pytest.mark.parametrize(("capability", "supported"), [
+    ((8, 0), False), ((8, 6), False), ((8, 9), True), ((9, 0), True), ((10, 0), False),
+])
+def test_trimmed_mean_capabilities(capability, supported):
+    assert _supports_trimmed_mean(capability) is supported
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
-def test_device_trimmed_mean_restores_member_signs_and_preserves_nonfinite_validation():
+def test_device_trimmed_mean_restores_member_signs_and_preserves_nonfinite_validation(monkeypatch):
     device = torch.device("cuda", torch.cuda.current_device())
-    if not HAS_TRITON or torch.version.hip is not None or torch.cuda.get_device_capability(device)[0] != 9:
-        pytest.skip("Requires NVIDIA Hopper and Triton")
+    if not HAS_TRITON or torch.version.hip is not None or not _supports_trimmed_mean(torch.cuda.get_device_capability(device)):
+        pytest.skip("Requires NVIDIA Ada or Hopper and Triton")
     levels, _, alignment = trimmed_member_quantiles("mean", None)
     signs = np.array([-1, 1, 1, -1, -1, 1, -1, 1], dtype=np.float32)
     target = TargetPreprocessor(classification=False)
@@ -50,6 +57,19 @@ def test_device_trimmed_mean_restores_member_signs_and_preserves_nonfinite_valid
     means = _host_output(raw, reduce)
     assert isinstance(means, ReducedMean)
     np.testing.assert_allclose(means.values, host(raw.cpu().numpy()), rtol=1e-14, atol=1e-14)
+
+    # A split group cannot trim independently. Allocation failure also returns
+    # the original quantiles and must not disable reduction on subsequent calls.
+    assert reduce(raw[:4]) is None
+
+    def fail_allocation(*args, **kwargs):
+        raise torch.cuda.OutOfMemoryError("injected allocation failure")
+
+    with monkeypatch.context() as context:
+        context.setattr(torch, "empty", fail_allocation)
+        fallback = _host_output(raw, reduce)
+    np.testing.assert_array_equal(fallback, raw.cpu().numpy())
+    assert isinstance(_host_output(raw, reduce), ReducedMean)
 
     members[:5, 0, 18] = np.inf
     raw = native_input(members)
