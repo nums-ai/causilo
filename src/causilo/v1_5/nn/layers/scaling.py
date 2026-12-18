@@ -33,6 +33,23 @@ def bounded_multiplier(value: Tensor, limit: float) -> Tensor:
     return (radius * (value.float() / radius).tanh()).exp().to(value.dtype)
 
 
+def _inplace_gelu(project: nn.Module, gelu: nn.Module):
+    """Use the optional ATen operation only if the hidden tensor stays private."""
+    if type(project) is not nn.Linear or type(gelu) is not nn.GELU:
+        return None
+    try:
+        # Hooks can retain or replace the projection, or observe the GELU input.
+        if (
+            project._forward_hooks or gelu._forward_hooks or gelu._forward_pre_hooks
+            or nn.modules.module._global_forward_hooks or nn.modules.module._global_forward_pre_hooks
+        ):
+            return None
+        return torch.ops.aten.gelu_.default
+    except AttributeError:
+        # Hook registries and ATen overload names are private PyTorch details.
+        return None
+
+
 class _RowContent(nn.Sequential):
     """Reuse the private hidden projection during eager CUDA inference."""
 
@@ -44,17 +61,13 @@ class _RowContent(nn.Sequential):
             return super().forward(query)
 
         project, gelu, output = self
-        # Hooks can retain or replace the projection, or observe the GELU input.
-        if (
-            type(project) is not nn.Linear or type(gelu) is not nn.GELU
-            or project._forward_hooks or gelu._forward_hooks or gelu._forward_pre_hooks
-            or nn.modules.module._global_forward_hooks or nn.modules.module._global_forward_pre_hooks
-        ):
+        apply_inplace = _inplace_gelu(project, gelu)
+        if apply_inplace is None:
             return super().forward(query)
 
         hidden = project(query)
         if hidden.dtype == torch.float16 and hidden.is_contiguous():
-            return output(torch.ops.aten.gelu_.default(hidden, approximate=gelu.approximate))
+            return output(apply_inplace(hidden, approximate=gelu.approximate))
         return output(gelu(hidden))
 
 
