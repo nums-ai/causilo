@@ -33,15 +33,41 @@ def bounded_multiplier(value: Tensor, limit: float) -> Tensor:
     return (radius * (value.float() / radius).tanh()).exp().to(value.dtype)
 
 
+class _RowContent(nn.Sequential):
+    """Reuse the private hidden projection during eager CUDA inference."""
+
+    def forward(self, query: Tensor) -> Tensor:
+        if (
+            torch.compiler.is_compiling() or self.training or not torch.is_inference_mode_enabled()
+            or not query.is_cuda or torch.version.hip is not None or len(self) != 3
+        ):
+            return super().forward(query)
+
+        project, gelu, output = self
+        # Hooks can retain or replace the projection, or observe the GELU input.
+        if (
+            type(project) is not nn.Linear or type(gelu) is not nn.GELU
+            or project._forward_hooks or gelu._forward_hooks or gelu._forward_pre_hooks
+            or nn.modules.module._global_forward_hooks or nn.modules.module._global_forward_pre_hooks
+        ):
+            return super().forward(query)
+
+        hidden = project(query)
+        if hidden.dtype == torch.float16 and hidden.is_contiguous():
+            return output(torch.ops.aten.gelu_.default(hidden, approximate=gelu.approximate))
+        return output(gelu(hidden))
+
+
 class QueryScale(nn.Module):
     """Scale each head using its log context length and query content."""
 
-    def __init__(self, heads: int, head_width: int) -> None:
+    def __init__(self, heads: int, head_width: int, *, reuse_content: bool = False) -> None:
         super().__init__()
         self.heads = heads
         self.head_width = head_width
         self.length = nn.Sequential(nn.Linear(1, 64), nn.GELU(), nn.Linear(64, heads * head_width))
-        self.content = nn.Sequential(nn.Linear(head_width, 64), nn.GELU(), nn.Linear(64, head_width))
+        content = _RowContent if reuse_content else nn.Sequential
+        self.content = content(nn.Linear(head_width, 64), nn.GELU(), nn.Linear(64, head_width))
 
     def _length_gain(self, query: Tensor, key_count: int | Tensor | FrequencyWeights) -> Tensor:
         cache = None
