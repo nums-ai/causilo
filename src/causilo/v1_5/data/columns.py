@@ -117,7 +117,8 @@ class CanonicalColumns:
         ordered = table[:, self.order]
         for start, stop in self.ties:
             block = ordered[:, start:stop]
-            block[np.isnan(block)] = np.nan
             block[block == 0] = 0.0
             block.sort(axis=1)
+            # NumPy's sort can change NaN payload bits.
+            block[np.isnan(block)] = np.nan
         return ordered
