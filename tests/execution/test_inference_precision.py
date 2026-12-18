@@ -8,6 +8,7 @@ from causilo.model_selection import RUNTIME15_FORMAT, read_local_checkpoint
 from causilo.v1_5.checkpoints import load_checkpoint
 from causilo.v1_5.execution import precision, quantiles
 from causilo.v1_5.nn.checkpoint import validate_checkpoint
+from causilo.v1_5.nn.column import ColumnAttention
 from causilo.v1_5.nn.layers import normalization
 from causilo.v1_5.nn.layers.attention import Attention
 from causilo.v1_5.nn.layers.feedforward import FeedForward
@@ -302,3 +303,33 @@ def test_native_quantile_tails_follow_adjacent_points_and_preserve_request_order
     torch.testing.assert_close(
         quantiles.interpolate_quantiles(values, [0.65, 0.65]), actual[:, [1, 3]], rtol=0, atol=0,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA autocast")
+def test_column_releases_strided_fp32_norm_before_expansion():
+    import weakref
+
+    layer = ColumnAttention(256, 8, 2, scale_query=False)
+    layer = layer.cuda().eval()
+    rows = torch.randn(1, 4096, 8, 256, device="cuda").transpose(1, 2)
+    update = torch.randn(rows.shape, dtype=torch.float16, device="cuda")
+    buffers = []
+
+    def remember_norm(module, inputs, output):
+        assert output.dtype == torch.float32
+        buffers.append(weakref.ref(output))
+
+    def check_projection(module, inputs):
+        assert inputs[0].dtype == torch.float16
+        assert buffers[0]() is None
+
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+        residual = rows + update
+        expected = residual + layer.feedforward(layer.feedforward_norm(residual))
+        with (
+            layer.feedforward_norm.register_forward_hook(remember_norm),
+            layer.feedforward.value.register_forward_pre_hook(check_projection),
+        ):
+            actual = layer._finish(rows, update)
+    assert len(buffers) == 1
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)

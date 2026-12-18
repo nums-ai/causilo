@@ -8,6 +8,7 @@ from torch import Tensor, nn
 from .cache import KVPair
 from .frequency import FrequencyWeights
 from .layers.attention import AttentionLayer
+from .layers.feedforward import projection_input
 from .layers.normalization import feedforward_residual, large_residual
 from .model_config import COLUMN_HEADS, COLUMN_LATENTS, EXPANSION, ModelConfig
 
@@ -18,6 +19,9 @@ class ColumnAttention(AttentionLayer):
     def _finish(self, rows: Tensor, update: Tensor) -> Tensor:
         if large_residual(rows):
             residual, normalized = feedforward_residual(rows, update, self.feedforward_norm)
+            # Release a strided-path FP32 grid before both expanded projections are live.
+            if not torch.is_grad_enabled() and not torch.compiler.is_compiling():
+                normalized = projection_input(normalized)
             return residual + self.feedforward(normalized)
         return super()._finish(rows, update)
 

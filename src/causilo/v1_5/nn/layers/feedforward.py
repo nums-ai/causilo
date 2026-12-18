@@ -19,6 +19,16 @@ def _bf16_gated_product(value: Tensor, gate: Tensor) -> Tensor:
     return (F.silu(gate.float()) * value.float()).bfloat16()
 
 
+def projection_input(rows: Tensor) -> Tensor:
+    """Share the autocast conversion between the two projections."""
+    if (
+        rows.dtype == torch.float32 and rows.is_cuda
+        and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.float16
+    ):
+        return rows.to(torch.float16)
+    return rows
+
+
 class FeedForward(nn.Module):
     """Expand and contract the final hidden-width axis with SwiGLU."""
 
@@ -36,14 +46,7 @@ class FeedForward(nn.Module):
         self._output_bias_bf16 = self.output.bias.detach().to(torch.bfloat16)
 
     def forward(self, rows: Tensor) -> Tensor:
-        if (
-            rows.dtype == torch.float32
-            and rows.is_cuda
-            and torch.is_autocast_enabled("cuda")
-            and torch.get_autocast_dtype("cuda") == torch.float16
-        ):
-            # Share the autocast conversion between the two projections.
-            rows = rows.to(torch.float16)
+        rows = projection_input(rows)
         value = self.value(rows)
         gate = self.gate(rows)
         if value.is_cuda and value.dtype == torch.float16:
