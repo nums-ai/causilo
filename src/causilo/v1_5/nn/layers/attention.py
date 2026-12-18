@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import math
+from typing import Literal
 
+import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
 from ..cache import KVPair
 from ..frequency import FrequencyWeights
 from .feedforward import FeedForward
-from .functional import scaled_attention, unit_rms
+from .functional import can_normalize_heads, scaled_attention, unit_rms
 from .normalization import create_norm
 from .scaling import QueryScale
 
@@ -42,17 +44,37 @@ class Attention(nn.Module):
         query = F.linear(rows, self.projection.weight[:self.width], self.projection.bias[:self.width])
         return self._normalized_heads(query)
 
-    def prepare_context(self, rows: Tensor, *, contiguous: bool = False) -> KVPair:
-        """Project context into reusable K/V without computing queries."""
+    def _can_interleave(self, rows: Tensor) -> bool:
+        # Limit layout changes to the runner's FP16 autocast path. Explicit .half()
+        # calls outside autocast retain PyTorch's planar projection layout.
+        return (
+            can_normalize_heads(rows, self.width // self.heads)
+            and not torch.compiler.is_compiling()
+            and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.float16
+        )
+
+    def _project_kv(self, rows: Tensor, *, layout: Literal["split", "planar", "interleaved"]) -> KVPair:
         packed = F.linear(
             rows, self.projection.weight[self.width:], self.projection.bias[self.width:],
         )
-        if contiguous:
-            # Match the K/V packing used by the joint projection in prefill.
-            key, value = packed.unflatten(-1, (2, self.width)).movedim(-2, 0).contiguous().unbind(0)
-        else:
+        if layout == "interleaved" and packed.dtype == torch.float16 and packed.is_contiguous():
+            from ...kernels.triton.head_normalization import normalize_interleaved_keys_
+
+            normalize_interleaved_keys_(packed, self.heads)
             key, value = packed.split(self.width, dim=-1)
+            return KVPair(self._heads(key), self._heads(value))
+        if layout == "split":
+            key, value = packed.split(self.width, dim=-1)
+        else:
+            # Match the K/V packing used by PyTorch's joint projection in prefill.
+            key, value = packed.unflatten(-1, (2, self.width)).movedim(-2, 0).contiguous().unbind(0)
         return KVPair(self._normalized_heads(key), self._heads(value))
+
+    def prepare_context(self, rows: Tensor, *, match_prefill: bool = False) -> KVPair:
+        """Project K/V alone, optionally matching the layout of a joint prefill."""
+        if not match_prefill:
+            return self._project_kv(rows, layout="split")
+        return self._project_kv(rows, layout="interleaved" if self._can_interleave(rows) else "planar")
 
     def project(
         self,
@@ -62,6 +84,8 @@ class Attention(nn.Module):
         separate_kv: bool = False,
     ) -> tuple[Tensor, KVPair]:
         """Project Q/K/V together for a direct or prefill attention step."""
+        if not separate_kv and query is not context and self._can_interleave(context):
+            return self.prepare_query(query), self._project_kv(context, layout="interleaved")
         # Column prefill uses separate K and V projections of the same normalized context.
         # A distinct view selects those projections by identity and shares the context storage.
         values = context.view_as(context) if separate_kv else context
@@ -115,9 +139,9 @@ class AttentionLayer(nn.Module):
         combined = rows + update
         return combined + self.feedforward(self.feedforward_norm(combined))
 
-    def prepare(self, context: Tensor, *, contiguous: bool = False) -> KVPair:
+    def prepare(self, context: Tensor, *, match_prefill: bool = False) -> KVPair:
         """Prepare K/V for replay without advancing any query rows."""
-        return self.attention.prepare_context(self.attention_norm(context), contiguous=contiguous)
+        return self.attention.prepare_context(self.attention_norm(context), match_prefill=match_prefill)
 
     def query(self, rows: Tensor, context: KVPair, weights: FrequencyWeights | None = None) -> Tensor:
         """Apply the residual layer using reusable context K/V."""

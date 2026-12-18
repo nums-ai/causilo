@@ -225,6 +225,30 @@ def test_head_normalization_fallback_matches_torch_for_strided_inputs(device):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="Requires NVIDIA CUDA")
+@pytest.mark.parametrize("head_width", [8, 16, 32, 64, 128])
+def test_interleaved_projection_matches_packed_heads_and_preserves_values(head_width):
+    pytest.importorskip("triton")
+    layer = Attention(width=3 * head_width, heads=3, scale_query=False).cuda().eval()
+    rows = torch.randn(2, 3, 19, layer.width, device="cuda")
+    context = rows[..., :17, :]
+    original = rows.clone()
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+        query, key, value = torch.nn.functional._in_projection_packed(
+            rows, context, context, layer.projection.weight, layer.projection.bias,
+        )
+        projected, joint = layer.project(rows, context)
+        torch.testing.assert_close(projected, _torch_head_rms(layer._heads(query)), rtol=0, atol=0)
+        for pair in (joint, layer.prepare_context(context, match_prefill=True)):
+            torch.testing.assert_close(pair.key, _torch_head_rms(layer._heads(key)), rtol=0, atol=0)
+            torch.testing.assert_close(pair.value, layer._heads(value), rtol=0, atol=0)
+            assert pair.key.stride() == pair.value.stride()
+            assert pair.key.stride(-2) == 2 * layer.width
+            assert pair.key.untyped_storage().nbytes() == 2 * pair.key.nbytes
+            assert pair.value.data_ptr() == pair.key.data_ptr() + layer.width * pair.key.element_size()
+    assert torch.equal(rows, original)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="Requires NVIDIA CUDA")
 def test_cuda_projected_cache_keeps_only_two_disjoint_head_buffers():
     pytest.importorskip("triton")
     layer = Attention(width=32, heads=4, scale_query=False).cuda().half()
@@ -238,7 +262,7 @@ def test_cuda_projected_cache_keeps_only_two_disjoint_head_buffers():
         actual_query, joint = layer.project(rows, context)
         torch.testing.assert_close(actual_query, _torch_head_rms(layer._heads(query)), rtol=0, atol=0)
         expected_key = _torch_head_rms(layer._heads(key))
-        for cache in (joint, layer.prepare_context(context, contiguous=True)):
+        for cache in (joint, layer.prepare_context(context, match_prefill=True)):
             torch.testing.assert_close(cache.key, expected_key, rtol=0, atol=0, check_stride=True)
             torch.testing.assert_close(cache.value, layer._heads(value), rtol=0, atol=0, check_stride=True)
             storage = cache.key.untyped_storage()

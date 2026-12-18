@@ -37,11 +37,16 @@ def _mean_squares(values, HEADS: tl.constexpr, WIDTH: tl.constexpr):
 @triton.jit(do_not_specialize=["head_count"])
 def _normalize(
     PACKED, head_count, WIDTH: tl.constexpr, BLOCK_HEADS: tl.constexpr, EPS: tl.constexpr,
+    KV_HEADS: tl.constexpr = 0,
 ):
     # The flattened head grid can exceed two billion elements.
     heads = tl.program_id(0).to(tl.int64) * BLOCK_HEADS + tl.arange(0, BLOCK_HEADS)
     columns = tl.arange(0, WIDTH)
-    offsets = heads[:, None] * WIDTH + columns[None, :]
+    # A packed K/V row contains all K heads followed by all V heads.
+    indices = heads
+    if KV_HEADS > 0:
+        indices = heads + (heads // KV_HEADS) * KV_HEADS
+    offsets = indices[:, None] * WIDTH + columns[None, :]
     active = heads[:, None] < head_count
     values = tl.load(PACKED + offsets, active, other=0).to(tl.float32)
     squares = _mean_squares(values, BLOCK_HEADS, WIDTH)
@@ -62,3 +67,12 @@ def normalize_packed_heads_(packed: torch.Tensor) -> None:
 @normalize_packed_heads_.register_fake
 def _normalize_inplace_fake(packed):
     return None
+
+
+def normalize_interleaved_keys_(packed: torch.Tensor, heads: int) -> None:
+    """Normalize only K in a fresh contiguous FP16 projection of shape (..., 2 * width)."""
+    width = packed.shape[-1] // (2 * heads)
+    count = packed.numel() // (2 * width)
+    _normalize[(triton.cdiv(count, 32),)](
+        packed, count, width, 32, torch.finfo(torch.float32).eps, heads, enable_fp_fusion=False,
+    )
