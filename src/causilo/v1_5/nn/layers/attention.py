@@ -24,13 +24,15 @@ class Attention(nn.Module):
     (*batch, heads, rows, head_width) with matching leading axes.
     """
 
-    def __init__(self, width: int, heads: int, *, scale_query: bool) -> None:
+    def __init__(self, width: int, heads: int, *, scale_query: bool, reuse_query_content: bool = False) -> None:
         super().__init__()
         self.width = width
         self.heads = heads
         self.projection = nn.Linear(width, 3 * width)
         self.output = nn.Linear(width, width)
-        self.scaling = QueryScale(heads, width // heads) if scale_query else None
+        self.scaling = (
+            QueryScale(heads, width // heads, reuse_content=reuse_query_content) if scale_query else None
+        )
 
     def _heads(self, rows: Tensor) -> Tensor:
         return rows.view(*rows.shape[:-1], self.heads, self.width // self.heads).transpose(-3, -2)

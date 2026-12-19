@@ -9,6 +9,7 @@ from torch import Tensor, nn
 
 from ...kernels import HAS_TRITON
 from ..frequency import FrequencyWeights
+from .hooks import has_forward_hooks
 
 LENGTH_GAIN_LIMIT = 8.0
 CONTENT_GAIN_LIMIT = 2.0
@@ -33,15 +34,46 @@ def bounded_multiplier(value: Tensor, limit: float) -> Tensor:
     return (radius * (value.float() / radius).tanh()).exp().to(value.dtype)
 
 
+class _RowContent(nn.Sequential):
+    """Reuse the private hidden projection during eager CUDA inference."""
+
+    def _inplace_gelu(self, query: Tensor):
+        """Select an in-place kernel only when the hidden projection stays private."""
+        if torch.compiler.is_compiling() or self.training or not torch.is_inference_mode_enabled():
+            return None
+        if not query.is_cuda or torch.version.hip is not None or len(self) != 3:
+            return None
+
+        project, gelu, _ = self
+        if type(project) is not nn.Linear or type(gelu) is not nn.GELU or has_forward_hooks(project, gelu):
+            return None
+        try:
+            return torch.ops.aten.gelu_.default
+        except AttributeError:
+            return None
+
+    def forward(self, query: Tensor) -> Tensor:
+        apply_inplace = self._inplace_gelu(query)
+        if apply_inplace is None:
+            return super().forward(query)
+
+        project, gelu, output = self
+        hidden = project(query)
+        if hidden.dtype == torch.float16 and hidden.is_contiguous():
+            return output(apply_inplace(hidden, approximate=gelu.approximate))
+        return output(gelu(hidden))
+
+
 class QueryScale(nn.Module):
     """Scale each head using its log context length and query content."""
 
-    def __init__(self, heads: int, head_width: int) -> None:
+    def __init__(self, heads: int, head_width: int, *, reuse_content: bool = False) -> None:
         super().__init__()
         self.heads = heads
         self.head_width = head_width
         self.length = nn.Sequential(nn.Linear(1, 64), nn.GELU(), nn.Linear(64, heads * head_width))
-        self.content = nn.Sequential(nn.Linear(head_width, 64), nn.GELU(), nn.Linear(64, head_width))
+        content = _RowContent if reuse_content else nn.Sequential
+        self.content = content(nn.Linear(head_width, 64), nn.GELU(), nn.Linear(64, head_width))
 
     def _length_gain(self, query: Tensor, key_count: int | Tensor | FrequencyWeights) -> Tensor:
         cache = None

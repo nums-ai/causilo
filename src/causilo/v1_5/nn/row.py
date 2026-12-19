@@ -15,8 +15,8 @@ class RowLayer(nn.Module):
     def __init__(self, width: int, heads: int, *, final: bool) -> None:
         super().__init__()
         self.final = final
-        self.gather = Attention(width, heads, scale_query=True)
-        self.broadcast = Attention(width, heads, scale_query=True)
+        self.gather = Attention(width, heads, scale_query=True, reuse_query_content=True)
+        self.broadcast = Attention(width, heads, scale_query=True, reuse_query_content=True)
         self.feedforward = FeedForward(width, EXPANSION)
         self.gather_norm = create_norm(width)
         self.broadcast_norm = create_norm(width)

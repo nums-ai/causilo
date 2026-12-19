@@ -4,11 +4,14 @@ import torch
 
 from causilo import CausiloClassifier
 from causilo.v1_5.nn.frequency import FrequencyWeights
+from causilo.v1_5.nn.layers.hooks import has_forward_hooks
 from causilo.v1_5.nn.layers.scaling import QueryScale, reuse_length_gains
+from causilo.v1_5.nn.row import RowLayer
 
 
-def test_query_scale_can_be_captured_as_one_graph():
-    layer = QueryScale(2, 4).eval()
+@pytest.mark.parametrize("reuse", [False, True])
+def test_query_scale_can_be_captured_as_one_graph(reuse):
+    layer = QueryScale(2, 4, reuse_content=reuse).eval()
     query = torch.randn(2, 2, 3, 4)
     with torch.inference_mode():
         compiled = torch.compile(layer, fullgraph=True, backend="eager")
@@ -93,3 +96,79 @@ def test_query_gain_matches_fp16_rounding(packed):
     expected = query * (length * bounded_multiplier(content, CONTENT_GAIN_LIMIT))
     actual = apply_query_gain(query, length, content, CONTENT_GAIN_LIMIT)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0, equal_nan=True, check_stride=True)
+
+
+def test_row_content_preserves_checkpoint_and_gradients():
+    content = RowLayer(8, 2, final=False).gather.scaling.content
+    reference = QueryScale(2, 4).content
+    reference.load_state_dict(content.state_dict())
+    query = torch.randn(2, 2, 3, 4, requires_grad=True)
+    actual = content(query)
+    expected = reference(query)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual.sum(), query), torch.autograd.grad(expected.sum(), query), atol=0, rtol=0,
+    )
+
+
+@pytest.mark.parametrize(("which", "name"), [
+    ("project", "_forward_hooks"),
+    ("project", "_forward_pre_hooks"),
+    ("gelu", "_forward_hooks"),
+    ("gelu", "_forward_pre_hooks"),
+    ("module", "_global_forward_hooks"),
+    ("module", "_global_forward_pre_hooks"),
+])
+def test_row_content_requires_known_hook_registries(monkeypatch, which, name):
+    project, gelu, _ = QueryScale(2, 4, reuse_content=True).content
+    owner = {"project": project, "gelu": gelu, "module": torch.nn.modules.module}[which]
+    # Only probe the guard while the registry used by Module.__call__ is absent.
+    with monkeypatch.context() as patch:
+        patch.delattr(owner, name, raising=False)
+        assert has_forward_hooks(project, gelu)
+
+
+def test_row_content_missing_aten_overload_uses_plain_sequence(monkeypatch):
+    content = QueryScale(2, 4, reuse_content=True).content.eval().half()
+    query = torch.randn(2, 2, 3, 4, dtype=torch.float16)
+    with torch.inference_mode():
+        expected = torch.nn.Sequential.forward(content, query)
+        # Exercise the eager NVIDIA path without requiring a GPU.
+        monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+        monkeypatch.setattr(torch.version, "hip", None)
+        monkeypatch.setattr(torch.ops.aten, "gelu_", object(), raising=False)
+        assert content._inplace_gelu(query) is None
+        actual = content(query)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip, reason="Requires NVIDIA CUDA")
+def test_row_content_reuses_only_unobserved_hidden_projection():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    content = RowLayer(8, 2, final=False).broadcast.scaling.content.cuda().eval()
+    try:
+        inplace = torch.ops.aten.gelu_.default
+    except AttributeError:
+        pytest.skip("In-place GELU unavailable")
+
+    class TrackGelu(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func == inplace:
+                reused.append(args[0].shape)
+            return func(*args, **(kwargs or {}))
+
+    query = torch.randn(2, 2, 11, 4, device="cuda")
+    original = query.clone()
+    reused, observed = [], []
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16), TrackGelu():
+        hidden = content[0](query)
+        expected = content[2](content[1](hidden))
+        actual = content(query)
+        with content[0].register_forward_hook(lambda m, args, result: observed.append(result)):
+            hooked = content(query)
+    assert reused == [(2, 2, 11, 64)]
+    for result in (actual, hooked):
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
+    torch.testing.assert_close(observed[0], hidden, atol=0, rtol=0)
+    torch.testing.assert_close(query, original, atol=0, rtol=0)
