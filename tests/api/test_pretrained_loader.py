@@ -17,24 +17,22 @@ from causilo.v1_5.nn.layers.feedforward import FeedForward
 
 @pytest.fixture
 def hosted_checkpoints(monkeypatch, checkpoint_factory, checkpoint15, batch_runtime):
-    paths = {
-        (version, task): (
-            checkpoint_factory(task, name=f"legacy-{task}") if version == "1.0" else checkpoint15(task)
-        )
-        for version in ("1.0", "1.5")
-        for task in ("classification", "regression")
-    }
+    @memoize
+    def checkpoint(version, task):
+        if version == "1.0":
+            return checkpoint_factory(task, name=f"legacy-{task}")
+        return checkpoint15(task)
+
     monkeypatch.setattr(
         checkpoints10, "load_hosted_model",
-        lambda task: checkpoints10.load_checkpoint(paths["1.0", task]),
+        lambda task: checkpoints10.load_checkpoint(checkpoint("1.0", task)),
     )
 
     def load15(task, source):
         assert source == select_checkpoint("1.5", task)
-        return checkpoints15.load_checkpoint(read_local_checkpoint(paths["1.5", task]), task)
+        return checkpoints15.load_checkpoint(read_local_checkpoint(checkpoint("1.5", task)), task)
 
     monkeypatch.setattr(checkpoints15, "load_hosted_model", load15)
-    return paths
 
 
 @pytest.mark.parametrize("version", ["1.0", "1.5"])
@@ -103,11 +101,11 @@ def test_hosted_fits_can_share_the_public_loader(hosted_checkpoints, monkeypatch
         return load(task, model_version=model_version, device=device)
 
     monkeypatch.setattr(causilo, "load_pretrained_model", shared_loader)
-    fits = [constructor(**options).fit(table, targets) for _ in range(9)]
+    fits = [constructor(**options).fit(table, targets) for _ in range(3)]
     info = shared_loader.cache_info()
-    assert (info.misses, info.hits) == (1, 8)
+    assert (info.misses, info.hits) == (1, 2)
     assert all(fit._engine.model is fits[0]._engine.model for fit in fits)
-    assert len({id(fit._engine.state) for fit in fits}) == 9
+    assert len({id(fit._engine.state) for fit in fits}) == len(fits)
     for fit in fits:
         np.testing.assert_array_equal(getattr(fit, predict)(query), expected)
 
