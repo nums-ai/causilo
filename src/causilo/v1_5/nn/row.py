@@ -5,6 +5,7 @@ from torch import Tensor, nn
 
 from .layers.attention import Attention
 from .layers.feedforward import FeedForward
+from .layers.hooks import has_forward_hooks
 from .layers.normalization import create_norm, feedforward_residual, large_residual
 from .model_config import EXPANSION, ROW_HEADS, ROW_LATENTS, ModelConfig
 
@@ -34,6 +35,25 @@ class RowLayer(nn.Module):
         context = self.broadcast_norm(broadcast_latents)
         return features + self.broadcast(query, context)
 
+    def _broadcast_update(self, combined: Tensor, full_query_count: int | None) -> Tensor:
+        query = self.broadcast_norm(combined)
+        # A distinct, packed K/V view keeps the original projection layout even on latent-only replay.
+        context = query[..., :ROW_LATENTS, :].contiguous()
+        if (
+            full_query_count is not None or torch.compiler.is_compiling()
+            or self.training or not torch.is_inference_mode_enabled()
+            or type(self.broadcast) is not Attention or self.broadcast.training
+            or "forward" in vars(self.broadcast)
+            or getattr(self.broadcast, "_compiled_call_impl", True) is not None
+            or has_forward_hooks(self.broadcast)
+        ):
+            return self.broadcast(query, context, full_query_count=full_query_count)
+
+        # Only the projected tensors are needed during query scaling and attention.
+        projected, keys = self.broadcast.project(query, context)
+        del query, context
+        return self.broadcast.attend(projected, keys)
+
     def _mix_tokens(
         self, latents: Tensor, features: Tensor, *, keep_features: bool = True,
     ) -> tuple[Tensor, Tensor, Tensor]:
@@ -41,18 +61,14 @@ class RowLayer(nn.Module):
         # Replay will reconstruct feature updates from the gathered latents on demand.
         combined = torch.cat((broadcast_latents, features), dim=-2) if keep_features else broadcast_latents
         full_query_count = None if keep_features else ROW_LATENTS + features.shape[-2]
-        query = self.broadcast_norm(combined)
-        # A distinct, packed K/V view keeps the original projection layout even on latent-only replay.
-        context = query[..., :ROW_LATENTS, :].contiguous()
+        update = self._broadcast_update(combined, full_query_count)
         if large_residual(combined, extra_elements=0 if keep_features else features.numel()):
-            update = self.broadcast(query, context, full_query_count=full_query_count)
-            del query, context
             combined, normalized = feedforward_residual(combined, update, self.feedforward_norm, prefix=ROW_LATENTS)
             del update
             latents = combined[..., :ROW_LATENTS, :] + self.feedforward(normalized)
             return latents, combined, broadcast_latents
-        combined = combined + self.broadcast(query, context, full_query_count=full_query_count)
-        del query, context
+        combined = combined + update
+        del update
         latents = combined[..., :ROW_LATENTS, :]
         latents = latents + self.feedforward(self.feedforward_norm(latents))
         return latents, combined, broadcast_latents

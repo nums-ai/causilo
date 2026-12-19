@@ -17,9 +17,9 @@ from .model_config import COLUMN_HEADS, COLUMN_LATENTS, EXPANSION, ModelConfig
 class ColumnAttention(AttentionLayer):
     """Prepare large column residuals directly in the feedforward input precision."""
 
-    def _finish(self, rows: Tensor, update: Tensor) -> Tensor:
+    def _feedforward_input(self, rows: Tensor, update: Tensor) -> tuple[Tensor, Tensor]:
         if not large_residual(rows):
-            return super()._finish(rows, update)
+            return super()._feedforward_input(rows, update)
 
         residual, normalized = feedforward_residual(rows, update, self.feedforward_norm)
         # Release the FP32 grid early unless a hook can observe the original input.
@@ -28,7 +28,7 @@ class ColumnAttention(AttentionLayer):
             and not has_forward_hooks(self.feedforward)
         ):
             normalized = projection_input(normalized)
-        return residual + self.feedforward(normalized)
+        return residual, normalized
 
 
 class ColumnLayer(nn.Module):
