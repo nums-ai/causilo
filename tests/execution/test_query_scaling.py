@@ -4,7 +4,8 @@ import torch
 
 from causilo import CausiloClassifier
 from causilo.v1_5.nn.frequency import FrequencyWeights
-from causilo.v1_5.nn.layers.scaling import QueryScale, _inplace_gelu, reuse_length_gains
+from causilo.v1_5.nn.layers.hooks import has_forward_hooks
+from causilo.v1_5.nn.layers.scaling import QueryScale, reuse_length_gains
 from causilo.v1_5.nn.row import RowLayer
 
 
@@ -112,6 +113,7 @@ def test_row_content_preserves_checkpoint_and_gradients():
 
 @pytest.mark.parametrize(("which", "name"), [
     ("project", "_forward_hooks"),
+    ("project", "_forward_pre_hooks"),
     ("gelu", "_forward_hooks"),
     ("gelu", "_forward_pre_hooks"),
     ("module", "_global_forward_hooks"),
@@ -123,7 +125,7 @@ def test_row_content_requires_known_hook_registries(monkeypatch, which, name):
     # Only probe the guard while the registry used by Module.__call__ is absent.
     with monkeypatch.context() as patch:
         patch.delattr(owner, name, raising=False)
-        assert _inplace_gelu(project, gelu) is None
+        assert has_forward_hooks(project, gelu)
 
 
 def test_row_content_missing_aten_overload_uses_plain_sequence(monkeypatch):
@@ -135,7 +137,7 @@ def test_row_content_missing_aten_overload_uses_plain_sequence(monkeypatch):
         monkeypatch.setattr(torch.Tensor, "is_cuda", True)
         monkeypatch.setattr(torch.version, "hip", None)
         monkeypatch.setattr(torch.ops.aten, "gelu_", object(), raising=False)
-        assert _inplace_gelu(content[0], content[1]) is None
+        assert content._inplace_gelu(query) is None
         actual = content(query)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 

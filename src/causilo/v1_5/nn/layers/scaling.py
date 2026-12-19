@@ -9,6 +9,7 @@ from torch import Tensor, nn
 
 from ...kernels import HAS_TRITON
 from ..frequency import FrequencyWeights
+from .hooks import has_forward_hooks
 
 LENGTH_GAIN_LIMIT = 8.0
 CONTENT_GAIN_LIMIT = 2.0
@@ -33,38 +34,30 @@ def bounded_multiplier(value: Tensor, limit: float) -> Tensor:
     return (radius * (value.float() / radius).tanh()).exp().to(value.dtype)
 
 
-def _inplace_gelu(project: nn.Module, gelu: nn.Module):
-    """Use the optional ATen operation only if the hidden tensor stays private."""
-    if type(project) is not nn.Linear or type(gelu) is not nn.GELU:
-        return None
-    try:
-        # Hooks can retain or replace the projection, or observe the GELU input.
-        if (
-            project._forward_hooks or gelu._forward_hooks or gelu._forward_pre_hooks
-            or nn.modules.module._global_forward_hooks or nn.modules.module._global_forward_pre_hooks
-        ):
-            return None
-        return torch.ops.aten.gelu_.default
-    except AttributeError:
-        # Hook registries and ATen overload names are private PyTorch details.
-        return None
-
-
 class _RowContent(nn.Sequential):
     """Reuse the private hidden projection during eager CUDA inference."""
 
-    def forward(self, query: Tensor) -> Tensor:
-        if (
-            torch.compiler.is_compiling() or self.training or not torch.is_inference_mode_enabled()
-            or not query.is_cuda or torch.version.hip is not None or len(self) != 3
-        ):
-            return super().forward(query)
+    def _inplace_gelu(self, query: Tensor):
+        """Select an in-place kernel only when the hidden projection stays private."""
+        if torch.compiler.is_compiling() or self.training or not torch.is_inference_mode_enabled():
+            return None
+        if not query.is_cuda or torch.version.hip is not None or len(self) != 3:
+            return None
 
-        project, gelu, output = self
-        apply_inplace = _inplace_gelu(project, gelu)
+        project, gelu, _ = self
+        if type(project) is not nn.Linear or type(gelu) is not nn.GELU or has_forward_hooks(project, gelu):
+            return None
+        try:
+            return torch.ops.aten.gelu_.default
+        except AttributeError:
+            return None
+
+    def forward(self, query: Tensor) -> Tensor:
+        apply_inplace = self._inplace_gelu(query)
         if apply_inplace is None:
             return super().forward(query)
 
+        project, gelu, output = self
         hidden = project(query)
         if hidden.dtype == torch.float16 and hidden.is_contiguous():
             return output(apply_inplace(hidden, approximate=gelu.approximate))
