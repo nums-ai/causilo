@@ -15,9 +15,9 @@ The default and Light modes use the same checkpoint for each task.
 ## Model licenses
 
 - **Causilo 1.0** classifier and regressor weights are covered by the
-  [license included in the original Causilo 1.0 release](https://huggingface.co/nums-ai/causilo/resolve/94f2bd91db0737d4da59f347910662905ecb5a09/LICENSE).
+  [Causilo 1.0 model license](https://huggingface.co/nums-ai/causilo/blob/main/LICENSE).
 - **Causilo 1.5 Classifier** and **Causilo 1.5 Regressor** weights are covered by
-  the [Nums AI Model License](https://huggingface.co/nums-ai/causilo-1.5/blob/4ca2275bae85014a19422e8c18fcf8f24c5c14e1/LICENSE).
+  the [Nums AI Model License](https://huggingface.co/nums-ai/causilo-1.5/blob/main/LICENSE).
 
 ## Download and load
 
