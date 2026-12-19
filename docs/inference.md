@@ -20,6 +20,9 @@ rows in `X` and `y`. When enabled, it also prepares the context cache.
 `predict(X)` applies the fitted preprocessing and uses the fixed checkpoint
 to make predictions for query rows.
 
+For gradients with respect to numeric query inputs, see
+[differentiable prediction](differentiable.md).
+
 ## Context size
 
 Both modes of Causilo 1.5 use all eligible context rows by default
