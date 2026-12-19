@@ -9,6 +9,7 @@ from .cache import KVPair
 from .frequency import FrequencyWeights
 from .layers.attention import AttentionLayer
 from .layers.feedforward import projection_input
+from .layers.hooks import has_forward_hooks
 from .layers.normalization import feedforward_residual, large_residual
 from .model_config import COLUMN_HEADS, COLUMN_LATENTS, EXPANSION, ModelConfig
 
@@ -17,13 +18,17 @@ class ColumnAttention(AttentionLayer):
     """Prepare large column residuals directly in the feedforward input precision."""
 
     def _finish(self, rows: Tensor, update: Tensor) -> Tensor:
-        if large_residual(rows):
-            residual, normalized = feedforward_residual(rows, update, self.feedforward_norm)
-            # Release a strided-path FP32 grid before both expanded projections are live.
-            if not torch.is_grad_enabled() and not torch.compiler.is_compiling():
-                normalized = projection_input(normalized)
-            return residual + self.feedforward(normalized)
-        return super()._finish(rows, update)
+        if not large_residual(rows):
+            return super()._finish(rows, update)
+
+        residual, normalized = feedforward_residual(rows, update, self.feedforward_norm)
+        # Release the FP32 grid early unless a hook can observe the original input.
+        if (
+            not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+            and not has_forward_hooks(self.feedforward)
+        ):
+            normalized = projection_input(normalized)
+        return residual + self.feedforward(normalized)
 
 
 class ColumnLayer(nn.Module):

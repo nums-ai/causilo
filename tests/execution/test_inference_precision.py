@@ -333,3 +333,29 @@ def test_column_releases_strided_fp32_norm_before_expansion():
             actual = layer._finish(rows, update)
     assert len(buffers) == 1
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA autocast")
+@pytest.mark.parametrize("global_hook", [False, True])
+def test_large_column_hooks_see_original_normalization(global_hook):
+    layer = ColumnAttention(256, 8, 2, scale_query=False).cuda().eval()
+    rows = torch.randn(1, 4096, 8, 256, device="cuda").transpose(1, 2)
+    update = torch.randn(rows.shape, dtype=torch.float16, device="cuda")
+    observed = []
+
+    def observe(module, inputs):
+        if module is layer.feedforward:
+            observed.append(inputs[0])
+
+    register = (
+        torch.nn.modules.module.register_module_forward_pre_hook
+        if global_hook else layer.feedforward.register_forward_pre_hook
+    )
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+        normalized = layer.feedforward_norm(rows + update)
+        expected = layer._finish(rows, update)
+        with register(observe):
+            actual = layer._finish(rows, update)
+    assert len(observed) == 1
+    torch.testing.assert_close(observed[0], normalized, atol=0, rtol=0)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
