@@ -38,7 +38,7 @@ def test_column_norm_keeps_checkpoints_hooks_and_gradients():
 def test_strided_column_norm_matches_cuda_exactly(layout, monkeypatch):
     from causilo.v1_5.kernels.triton import column_normalization as kernel
 
-    monkeypatch.setattr(normalization, "_MIN_FUSED_ELEMENTS", 1)
+    monkeypatch.setattr(normalization, "_MIN_STRIDED_ELEMENTS", 1)
     norm = ColumnAttention(256, 4, 2, scale_query=True).attention_norm.cuda().eval()
     norm.weight.normal_(1, 0.2)
     # Include a tail shorter than the four vectors processed by each program.
@@ -68,10 +68,11 @@ def test_column_norm_falls_back_for_small_or_unsupported_inputs(monkeypatch):
     with patch.object(kernel, "normalize_columns", side_effect=AssertionError("unexpected kernel")):
         with torch.inference_mode():
             norm(x)
-            monkeypatch.setattr(normalization, "_MIN_FUSED_ELEMENTS", 1)
+            monkeypatch.setattr(normalization, "_MIN_STRIDED_ELEMENTS", 1)
             norm(x.contiguous())
             norm(x[:1].expand_as(x))
-            norm(x.half())
+            half = normalization.ColumnRMSNorm(256, eps=1e-5, device="cuda", dtype=torch.float16)
+            half.eval()(x.half())
             norm(torch.randn(2, 256, 7, device="cuda").transpose(1, 2))
             norm.train()(x)
         norm.eval()(x).sum().backward()

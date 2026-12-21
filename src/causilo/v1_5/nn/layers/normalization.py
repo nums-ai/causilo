@@ -5,8 +5,10 @@ from torch import Tensor, nn
 
 from ...kernels import HAS_TRITON
 
-# Use the specialized CUDA paths only for large tensors (32 MiB of FP32 values).
+# Smaller residuals finish in PyTorch before a specialized CUDA launch saves wall time.
 _MIN_FUSED_ELEMENTS = 8 * 1024 * 1024
+# The isolated kernel wins earlier, but predictions can still be launch-bound at 32 MiB.
+_MIN_STRIDED_ELEMENTS = 16 * 1024 * 1024  # 64 MiB of FP32 values
 
 
 class ColumnRMSNorm(nn.RMSNorm):
@@ -14,7 +16,7 @@ class ColumnRMSNorm(nn.RMSNorm):
 
     def forward(self, x: Tensor) -> Tensor:
         if (
-            x.numel() >= _MIN_FUSED_ELEMENTS
+            x.numel() >= _MIN_STRIDED_ELEMENTS
             and x.is_cuda and HAS_TRITON and torch.version.hip is None
             and not x.is_contiguous()
             and not self.training and torch.is_inference_mode_enabled() and not torch.compiler.is_compiling()
