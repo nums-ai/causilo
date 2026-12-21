@@ -130,11 +130,13 @@ class Attention(nn.Module):
 class AttentionLayer(nn.Module):
     """Pre-normalized attention and feedforward residual updates."""
 
+    attention_norm_type = nn.RMSNorm
+
     def __init__(self, width: int, heads: int, expansion: int, *, scale_query: bool) -> None:
         super().__init__()
         self.attention = Attention(width, heads, scale_query=scale_query)
         self.feedforward = FeedForward(width, expansion)
-        self.attention_norm = create_norm(width)
+        self.attention_norm = create_norm(width, self.attention_norm_type)
         self.feedforward_norm = create_norm(width)
 
     def _finish(self, rows: Tensor, update: Tensor) -> Tensor:

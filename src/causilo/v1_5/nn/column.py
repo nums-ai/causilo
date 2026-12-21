@@ -10,12 +10,14 @@ from .frequency import FrequencyWeights
 from .layers.attention import AttentionLayer
 from .layers.feedforward import projection_input
 from .layers.hooks import has_forward_hooks
-from .layers.normalization import feedforward_residual, large_residual
+from .layers.normalization import ColumnRMSNorm, feedforward_residual, large_residual
 from .model_config import COLUMN_HEADS, COLUMN_LATENTS, EXPANSION, ModelConfig
 
 
 class ColumnAttention(AttentionLayer):
-    """Prepare large column residuals directly in the feedforward input precision."""
+    """Normalize strided column inputs and prepare large feedforward residuals."""
+
+    attention_norm_type = ColumnRMSNorm
 
     def _finish(self, rows: Tensor, update: Tensor) -> Tensor:
         if not large_residual(rows):

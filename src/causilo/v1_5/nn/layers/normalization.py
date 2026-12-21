@@ -5,12 +5,33 @@ from torch import Tensor, nn
 
 from ...kernels import HAS_TRITON
 
-# Smaller residuals finish in PyTorch before a specialized CUDA launch saves wall time.
+# Use the specialized CUDA paths only for large tensors (32 MiB of FP32 values).
 _MIN_FUSED_ELEMENTS = 8 * 1024 * 1024
 
 
-def create_norm(width: int) -> nn.RMSNorm:
-    return nn.RMSNorm(width, eps=1e-5)
+class ColumnRMSNorm(nn.RMSNorm):
+    """Read large transposed grids and sliced column tiles without a contiguous copy."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        if (
+            x.numel() >= _MIN_FUSED_ELEMENTS
+            and x.is_cuda and HAS_TRITON and torch.version.hip is None
+            and not x.is_contiguous()
+            and not self.training and torch.is_inference_mode_enabled() and not torch.compiler.is_compiling()
+            and x.ndim in (3, 4) and x.shape[-1] == 256 and x.dtype == torch.float32
+            and x.stride(-1) == 1 and all(s > 0 for s in x.stride()[:-1])
+            and self.normalized_shape == (256,) and self.eps is not None
+            and self.weight is not None and self.weight.dtype == torch.float32
+            and self.weight.device == x.device and self.weight.is_contiguous()
+        ):
+            from ...kernels.triton.column_normalization import normalize_columns
+
+            return normalize_columns(x, self.weight, self.eps)
+        return super().forward(x)
+
+
+def create_norm(width: int, norm_type: type[nn.RMSNorm] = nn.RMSNorm) -> nn.RMSNorm:
+    return norm_type(width, eps=1e-5)
 
 
 def large_residual(rows: Tensor, *, extra_elements: int = 0) -> bool:
