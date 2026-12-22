@@ -95,13 +95,19 @@ def test_loader_validates_native_config(changes, message):
         validate_checkpoint(record | changes)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA SwiGLU precision")
-def test_swiglu_product_matches_bf16_rounding():
+@pytest.fixture
+def gated_product():
+    if not torch.cuda.is_available():
+        pytest.skip("Requires CUDA SwiGLU precision")
     pytest.importorskip("triton")
     if torch.version.hip is not None or not precision.supports_bf16(torch.device("cuda")):
         pytest.skip("Requires native NVIDIA BF16")
     from causilo.v1_5.kernels.triton.swiglu import gated_product
 
+    return gated_product
+
+
+def test_swiglu_product_matches_bf16_rounding(gated_product):
     bits = torch.arange(-32768, 32768, device="cuda", dtype=torch.int32).to(torch.int16)
     gate = bits.view(torch.float16)
     value = gate.roll(1009)
@@ -115,15 +121,9 @@ def test_swiglu_product_matches_bf16_rounding():
     assert torch.equal(actual.view(torch.int16)[valid], expected.view(torch.int16)[valid])
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA SwiGLU precision")
 @pytest.mark.parametrize("size", [1, 255, 256, 257, 65537])
 @torch.inference_mode()
-def test_cuda_swiglu_can_reuse_value_storage(size):
-    pytest.importorskip("triton")
-    if torch.version.hip is not None or not precision.supports_bf16(torch.device("cuda")):
-        pytest.skip("Requires native NVIDIA BF16")
-    from causilo.v1_5.kernels.triton.swiglu import gated_product
-
+def test_cuda_swiglu_can_reuse_value_storage(size, gated_product):
     gate_bits = torch.arange(size, device="cuda", dtype=torch.int32).to(torch.int16)
     gate = gate_bits.clone().view(torch.float16)
     value = gate.roll(1009)
@@ -305,14 +305,20 @@ def test_native_quantile_tails_follow_adjacent_points_and_preserve_request_order
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA autocast")
-def test_column_releases_strided_fp32_norm_before_expansion():
-    import weakref
-
-    layer = ColumnAttention(256, 8, 2, scale_query=False)
-    layer = layer.cuda().eval()
+@pytest.fixture
+def large_strided_column():
+    if not torch.cuda.is_available():
+        pytest.skip("Requires CUDA autocast")
+    layer = ColumnAttention(256, 8, 2, scale_query=False).cuda().eval()
     rows = torch.randn(1, 4096, 8, 256, device="cuda").transpose(1, 2)
     update = torch.randn(rows.shape, dtype=torch.float16, device="cuda")
+    return layer, rows, update
+
+
+def test_column_releases_strided_fp32_norm_before_expansion(large_strided_column):
+    import weakref
+
+    layer, rows, update = large_strided_column
     buffers = []
 
     def remember_norm(module, inputs, output):
@@ -335,12 +341,9 @@ def test_column_releases_strided_fp32_norm_before_expansion():
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA autocast")
 @pytest.mark.parametrize("global_hook", [False, True])
-def test_large_column_hooks_see_original_normalization(global_hook):
-    layer = ColumnAttention(256, 8, 2, scale_query=False).cuda().eval()
-    rows = torch.randn(1, 4096, 8, 256, device="cuda").transpose(1, 2)
-    update = torch.randn(rows.shape, dtype=torch.float16, device="cuda")
+def test_large_column_hooks_see_original_normalization(large_strided_column, global_hook):
+    layer, rows, update = large_strided_column
     observed = []
 
     def observe(module, inputs):

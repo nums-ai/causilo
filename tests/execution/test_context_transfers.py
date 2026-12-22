@@ -82,10 +82,7 @@ def test_export_interleaved_cache_owns_compact_cpu_storage(device):
         assert actual.data_ptr() != original.data_ptr()
 
 
-@cuda
-@pytest.mark.parametrize("members", [1, 2])
-@torch.inference_mode()
-def test_interleaved_cache_offload_and_streaming_match_resident_predictions(monkeypatch, members):
+def _cuda_prediction_cache(members):
     pytest.importorskip("triton")
     if torch.version.hip is not None:
         pytest.skip("Requires NVIDIA CUDA")
@@ -95,7 +92,16 @@ def test_interleaved_cache_offload_and_streaming_match_resident_predictions(monk
     context = torch.randn(members, 127, config.prediction_width, device=device)
     query = torch.randn(members, 33, config.prediction_width, device=device)
     cache = runner.build_cache(context, torch.randn(members, 127, device=device))
-    assert all(p.key.stride(-2) == 2 * config.prediction_width for p in cache.layers.values())
+    return runner, query, cache
+
+
+@cuda
+@pytest.mark.parametrize("members", [1, 2])
+@torch.inference_mode()
+def test_interleaved_cache_offload_and_streaming_match_resident_predictions(monkeypatch, members):
+    runner, query, cache = _cuda_prediction_cache(members)
+    device = query.device
+    assert all(p.key.stride(-2) == 2 * query.shape[-1] for p in cache.layers.values())
     expected = runner.predict_cached(query, cache, num_classes=0)
     torch.cuda.synchronize(device)
     torch.cuda.reset_peak_memory_stats(device)
@@ -122,15 +128,7 @@ def test_interleaved_cache_offload_and_streaming_match_resident_predictions(monk
 @cuda
 @torch.inference_mode()
 def test_chunked_prediction_uploads_only_the_selected_packed_members(monkeypatch):
-    pytest.importorskip("triton")
-    if torch.version.hip is not None:
-        pytest.skip("Requires NVIDIA CUDA")
-    device = torch.device("cuda", 0)
-    config = ModelConfig(width=32, column_depth=1, prediction_depth=3, max_classes=0)
-    runner = PredictionRunner(PredictionBlock(config).to(device).eval(), device)
-    context = torch.randn(5, 127, config.prediction_width, device=device)
-    query = torch.randn(5, 33, config.prediction_width, device=device)
-    cache = runner.build_cache(context, torch.randn(5, 127, device=device))
+    runner, query, cache = _cuda_prediction_cache(5)
     host = cache.to("cpu")
     monkeypatch.setattr(ChunkPlan, "choose", lambda items, _, device: ChunkPlan(items, 2, device, True))
     expected = runner.predict_cached(query, cache, num_classes=0)
