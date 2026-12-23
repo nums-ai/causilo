@@ -161,11 +161,10 @@ average all available predictions.
 
 ## Explain a prediction
 
-You can use **Causilo Explainer** with your fitted classifier or regressor
-to see which features contributed to a class probability or a regression mean.
-Install it from its own GitHub repository,
+Causilo Explainer computes feature contributions to a class probability
+or regression mean. Install it separately from
 [nums-ai/causilo-explainer ↗](https://github.com/nums-ai/causilo-explainer).
-It currently requires Causilo 1.5.1.
+It requires Causilo 1.5.1.
 
 ```sh
 python -m pip install git+https://github.com/nums-ai/causilo-explainer.git
