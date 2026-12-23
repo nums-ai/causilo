@@ -58,6 +58,10 @@ set `max_context=200_000`. Set `model_version="1.0"` to use **Causilo 1.0**.
 
 `fit` prepares preprocessing and an inference context from your labeled table. `predict` uses that context with fixed model weights.
 
+### Explain a prediction
+
+[Causilo Explainer](https://github.com/nums-ai/causilo-explainer) shows which features contributed to a prediction and how the score changes when you edit an input or remove a training row. See [installation and examples](docs/inference.md#explain-a-prediction) for this experimental companion package.
+
 ## Benchmarks
 
 <a href="https://nums.world/blog/causilo-1-5/#predictive-performance">

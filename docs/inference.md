@@ -159,6 +159,48 @@ the mean prediction integrates this quantile distribution with endpoints that
 include the fitted target range. Ensembles with fewer than four members
 average all available predictions.
 
+## Explain a prediction
+
+Install [Causilo Explainer](https://github.com/nums-ai/causilo-explainer)
+separately to explore a class probability or a regression mean. The
+experimental package currently requires Causilo 1.5.1.
+
+```sh
+python -m pip install git+https://github.com/nums-ai/causilo-explainer.git
+```
+
+For a fitted classifier and a pandas DataFrame `X_test`, explain the
+predicted class of the first row without refitting.
+
+```python
+from causilo_explainer import Explainer
+
+analysis = Explainer(classifier).explain(X_test.iloc[[0]])
+print(analysis.class_label, analysis.prediction)
+print(analysis.feature_effects().result.contributions)
+```
+
+With only a fitted model, the explainer treats hidden features as missing
+when computing Shapley contributions. Pass `class_label` to `explain` to
+inspect a specific probability. For regression, use
+`Explainer(regressor).explain(X_test.iloc[[0]])`.
+
+To measure how removing a training row changes the score, supply the
+original training DataFrame and labels. This fits a separate estimator
+with the same settings and leaves the caller's model unchanged. For a fit
+that used `sample_count` or sampled a larger context, use the fitted model
+directly to explain its existing predictions.
+
+```python
+explainer = Explainer(classifier, X_train, y_train)
+analysis = explainer.explain(X_test.iloc[[0]])
+print(analysis.context_effects([0, 1]).result.removals)
+```
+
+The [worked example](https://github.com/nums-ai/causilo-explainer/blob/main/examples/classification.py)
+also compares what-if scenarios, searches for edits that reach a target
+probability, and saves an interactive dashboard.
+
 ## Independent table batches
 
 Use `fit_batched` with nonempty string IDs to share model weights across
