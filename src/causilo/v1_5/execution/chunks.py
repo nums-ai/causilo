@@ -105,8 +105,9 @@ def reshape_keys(cache: BlockCache, leading: tuple[int, ...]) -> BlockCache:
 class ChunkRunner:
     """Run a typed stage operation on ordered flat batch partitions."""
 
-    def __init__(self, device: torch.device):
+    def __init__(self, device: torch.device, *, track_grad: bool = False):
         self.device = device
+        self.track_grad = track_grad
 
     def run(self, operation, rows: Tensor, workload: Workload) -> Tensor:
         return self.run_indexed(lambda part, _: operation(part), rows, workload)
@@ -137,7 +138,7 @@ class ChunkRunner:
                 if plan.limit >= items:
                     part = rows.to(self.device, non_blocking=True)
                     result = run_inference(
-                        self.device, operation, part, None, stage=workload.stage,
+                        self.device, operation, part, None, stage=workload.stage, track_grad=self.track_grad,
                     )
                     if self.device.type == "cuda" and not plan.keep_on_device and result.device.type != "cpu":
                         with reserve_host_spill(result.nbytes):
@@ -146,7 +147,7 @@ class ChunkRunner:
                 for section in plan.slices():
                     part = batch_items(rows, leading, section).to(self.device, non_blocking=True)
                     result = run_inference(
-                        self.device, operation, part, section, stage=workload.stage,
+                        self.device, operation, part, section, stage=workload.stage, track_grad=self.track_grad,
                     )
                     if destination is None:
                         reservations = ExitStack()
@@ -177,9 +178,9 @@ class ChunkRunner:
 class CacheRunner:
     """Build and query layer projections with the same batch order as their rows."""
 
-    def __init__(self, device: torch.device):
+    def __init__(self, device: torch.device, *, track_grad: bool = False):
         self.device = device
-        self.chunks = ChunkRunner(device)
+        self.chunks = ChunkRunner(device, track_grad=track_grad)
 
     def build(self, operation, rows: Tensor, workload: Workload) -> tuple[Tensor, BlockCache]:
         leading = tuple(rows.shape[:-2])

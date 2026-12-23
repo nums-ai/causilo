@@ -15,9 +15,9 @@ from .memory import Stage, Workload
 class FeatureEmbeddingRunner:
     """Project cells with ranks fitted on the context rows."""
 
-    def __init__(self, block: FeatureEmbedding, device: torch.device):
+    def __init__(self, block: FeatureEmbedding, device: torch.device, *, track_grad: bool = False):
         self.block = block
-        self.chunks = ChunkRunner(device)
+        self.chunks = ChunkRunner(device, track_grad=track_grad)
 
     def __call__(
         self,
@@ -92,11 +92,11 @@ def fit_column_context(
 class ColumnRunner:
     """Run one column attention block and manage its cached projections."""
 
-    def __init__(self, block: ColumnBlock, device: torch.device):
+    def __init__(self, block: ColumnBlock, device: torch.device, *, track_grad: bool = False):
         self.layers = block.layers
         self.width = block.width
-        self.chunks = ChunkRunner(device)
-        self.caches = CacheRunner(device)
+        self.chunks = ChunkRunner(device, track_grad=track_grad)
+        self.caches = CacheRunner(device, track_grad=track_grad)
 
     def __call__(
         self,

@@ -260,6 +260,17 @@ class CausiloClassifier(ClassifierMixin, BaseEstimator):
         probabilities = self.predict_proba(X)
         return self.classes_[probabilities.argmax(axis=1)]
 
+    def differentiable_predictor(self, *, output_type: str = "probability"):
+        """Experimental input gradients for probabilities or logits in class order.
+
+        Return a callable that preserves the query's autograd graph.
+        Uses all fitted members for numeric inputs. Causilo 1.5 requires a
+        shared CPU context. See docs/differentiable.md for rank discontinuities.
+        """
+        from .differentiable import DifferentiablePredictor
+
+        return DifferentiablePredictor(self, output_type=output_type)
+
     def fit_batched(self, tables):
         """Fit independent contexts from {table_id: (X, y)}; return self.
 
@@ -384,6 +395,17 @@ class CausiloRegressor(RegressorMixin, BaseEstimator):
         """
         levels = validate_regression_output(output_type, quantiles)
         return fitted_engine(self).predict(X, output_type=output_type, levels=levels)
+
+    def differentiable_predictor(self, *, output_type: str = "mean"):
+        """Experimental input gradients for the mean or median in target units.
+
+        Return a callable that preserves the query's autograd graph.
+        Uses all fitted members for numeric inputs. Causilo 1.5 requires a
+        shared CPU context. See docs/differentiable.md for rank discontinuities.
+        """
+        from .differentiable import DifferentiablePredictor
+
+        return DifferentiablePredictor(self, output_type=output_type)
 
     def fit_batched(self, tables):
         """Fit independent contexts from {table_id: (X, y)}; return self."""

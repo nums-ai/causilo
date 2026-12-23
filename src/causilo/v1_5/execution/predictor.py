@@ -13,11 +13,11 @@ from .memory import Stage, Workload
 class PredictionRunner:
     """Batch native prediction layers and their reusable caches."""
 
-    def __init__(self, block: PredictionBlock, device: torch.device):
+    def __init__(self, block: PredictionBlock, device: torch.device, *, track_grad: bool = False):
         self.block = block
         self.output_width = block.head.output.out_features
-        self.chunks = ChunkRunner(device)
-        self.caches = CacheRunner(device)
+        self.chunks = ChunkRunner(device, track_grad=track_grad)
+        self.caches = CacheRunner(device, track_grad=track_grad)
 
     def _forward(self, rows: Tensor, targets: Tensor, *, weights: FrequencyWeights | None) -> Tensor:
         conditioned = self.block.add_context_targets(rows, targets)

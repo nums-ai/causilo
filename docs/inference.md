@@ -332,3 +332,9 @@ sum no larger than `2**53`. Integer-valued floats are accepted. Zero-count rows
 are skipped when fitting. Both versions store one row per supplied observation
 with a positive count. Results can differ from explicit repetition because of
 floating-point rounding. Saved estimators retain their row counts.
+
+## Advanced usage
+
+[Input gradients (experimental)](differentiable.md) shows how to differentiate
+a prediction with respect to numeric query values. It uses the fitted ensemble, including
+the default configuration. Causilo 1.5 requires a shared context on CPU.
