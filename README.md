@@ -62,11 +62,16 @@ set `max_context=200_000`. Set `model_version="1.0"` to use **Causilo 1.0**.
 
 [![Open nums-ai/causilo-explainer on GitHub](https://img.shields.io/badge/GitHub-nums--ai%2Fcausilo--explainer-24292f?logo=github&style=flat)](https://github.com/nums-ai/causilo-explainer)
 
-Use **Causilo Explainer** to inspect feature contributions and compare
-predictions after changing an input or removing a training row.
+Install [Causilo Explainer](https://pypi.org/project/causilo-explainer/) from PyPI
+to inspect feature contributions and compare predictions after changing an input
+or removing a training row.
 
-See the [installation instructions ↗](https://github.com/nums-ai/causilo-explainer#install) and
-[worked example in the Explainer repository ↗](https://github.com/nums-ai/causilo-explainer#explain-one-prediction).
+```sh
+pip install causilo-explainer
+```
+
+[Quickstart ↗](https://nums-ai.github.io/causilo-explainer/getting-started.html) ·
+[Worked example ↗](https://github.com/nums-ai/causilo-explainer#explain-one-prediction)
 
 ## Benchmarks
 
