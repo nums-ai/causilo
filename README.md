@@ -65,7 +65,20 @@ set `max_context=200_000`. Set `model_version="1.0"` to use **Causilo 1.0**.
 Use **Causilo Explainer** to inspect feature contributions and compare
 predictions after changing an input or removing a training row.
 
-See the [installation instructions ↗](https://github.com/nums-ai/causilo-explainer#install) and
+With the source build and the optional Explainer installed, use DataFrames
+to predict once and run analyses on demand.
+
+```python
+clf.fit(X_train, y_train, retain_for_analysis=True)
+result = clf.predict_with_analysis(X_test)
+print(result.predictions)
+first = result.row(0)
+print(first.feature_effects().result.contributions)
+print(first.context_effects([0]).result.removals)
+```
+
+See [retention and costs](docs/inference.md#prediction-analysis),
+the [installation instructions ↗](https://github.com/nums-ai/causilo-explainer#install) and
 [worked example in the Explainer repository ↗](https://github.com/nums-ai/causilo-explainer#explain-one-prediction).
 
 ## Benchmarks

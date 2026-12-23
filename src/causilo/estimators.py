@@ -6,6 +6,7 @@ from numbers import Integral
 from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
 from sklearn.exceptions import NotFittedError
 
+from .analysis import AnalysisMixin, capture_context
 from .model_selection import (
     DEFAULT_MODEL_VERSION,
     RUNTIME15_FORMAT,
@@ -19,6 +20,7 @@ from .validation import validate_regression_output
 def invalidate_fit(estimator):
     """Discard both fitted modes before validating or preparing a replacement."""
     for name in (
+        "_analysis_token", "_analysis_context",
         "classes_", "n_features_in_", "feature_names_in_", "classes_batched_",
         "n_features_in_batched_", "feature_names_in_batched_",
     ):
@@ -86,9 +88,11 @@ def fit_options(estimator, engine):
     return options
 
 
-def fit_adapter(estimator, X, y, task, sample_count=None):
+def fit_adapter(estimator, X, y, task, sample_count=None, *, retain_for_analysis=False):
     """Invalidate old fitted attributes before replacing the engine's context."""
     invalidate_fit(estimator)
+    if not isinstance(retain_for_analysis, bool):
+        raise TypeError("retain_for_analysis must be a bool")
     engine = engine_for_fit(estimator, task)
     engine.fit(
         X,
@@ -96,6 +100,12 @@ def fit_adapter(estimator, X, y, task, sample_count=None):
         sample_count=sample_count,
         **fit_options(estimator, engine),
     )
+    if retain_for_analysis:
+        try:
+            estimator._analysis_context = capture_context(estimator, X, y, sample_count)
+        except Exception:
+            invalidate_fit(estimator)
+            raise
     publish_fitted_attributes(estimator)
     return estimator
 
@@ -137,7 +147,7 @@ def supported_input_tags(tags):
     return tags
 
 
-class CausiloClassifier(ClassifierMixin, BaseEstimator):
+class CausiloClassifier(ClassifierMixin, AnalysisMixin, BaseEstimator):
     """Classify rows using fixed model weights and a context of labeled rows.
 
     Parameters
@@ -224,7 +234,7 @@ class CausiloClassifier(ClassifierMixin, BaseEstimator):
         self.model_version = model_version
         self.max_context = max_context
 
-    def fit(self, X, y, sample_count=None):
+    def fit(self, X, y, sample_count=None, *, retain_for_analysis=False):
         """Prepare a context from X (rows, features) and y (rows,); return self.
 
         Feature NaNs are supported, target NaNs
@@ -236,8 +246,13 @@ class CausiloClassifier(ClassifierMixin, BaseEstimator):
         one per row. Zero-count rows are ignored. Counts reproduce repeated
         observations without expanding the table; fractional importance weights
         are unsupported. Omitting counts preserves the ordinary fit behavior.
+
+        Set retain_for_analysis=True to copy active DataFrame rows, labels and
+        counts in memory for analysis. Estimator serialization omits this copy.
         """
-        return fit_adapter(self, X, y, "classification", sample_count)
+        return fit_adapter(
+            self, X, y, "classification", sample_count, retain_for_analysis=retain_for_analysis,
+        )
 
     def predict_proba(self, X):
         """Return (rows, classes) probabilities using the fitted feature schema."""
@@ -288,7 +303,7 @@ class CausiloClassifier(ClassifierMixin, BaseEstimator):
         }
 
 
-class CausiloRegressor(RegressorMixin, BaseEstimator):
+class CausiloRegressor(RegressorMixin, AnalysisMixin, BaseEstimator):
     """Predict one continuous target using fixed model weights and a context of labeled rows.
 
     Parameters
@@ -367,14 +382,19 @@ class CausiloRegressor(RegressorMixin, BaseEstimator):
         self.model_version = model_version
         self.max_context = max_context
 
-    def fit(self, X, y, sample_count=None):
+    def fit(self, X, y, sample_count=None, *, retain_for_analysis=False):
         """Prepare preprocessing and an inference context from X and finite y.
 
         Return self. Feature NaNs are supported; a failed refit clears old state.
         sample_count optionally gives nonnegative integer repetition counts;
         zero-count rows are ignored and fractional weights are unsupported.
+
+        Set retain_for_analysis=True to copy active DataFrame rows, labels and
+        counts in memory for analysis. Estimator serialization omits this copy.
         """
-        return fit_adapter(self, X, y, "regression", sample_count)
+        return fit_adapter(
+            self, X, y, "regression", sample_count, retain_for_analysis=retain_for_analysis,
+        )
 
     def predict(self, X, *, output_type: str = "mean", quantiles=None):
         """Predict in target units using the selected output mode.

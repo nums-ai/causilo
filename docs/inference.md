@@ -20,6 +20,34 @@ rows in `X` and `y`. When enabled, it also prepares the context cache.
 `predict(X)` applies the fitted preprocessing and uses the fixed checkpoint
 to make predictions for query rows.
 
+## Prediction analysis
+
+Install the source builds together in a fresh environment while the estimator
+integration is unreleased.
+
+```sh
+python -m pip install git+https://github.com/nums-ai/causilo.git git+https://github.com/nums-ai/causilo-explainer.git
+```
+
+Use `model.predict_with_analysis(X_test)` after a single-table fit.
+The call runs one prediction on a DataFrame. Classifiers derive both
+`.predictions` and `.probabilities` from one probability matrix. Regressors
+return means and set `.probabilities` to None. Use `.row(0)` to inspect a
+prediction or pass `class_label` to compare one probability across rows.
+Check `.usage()` to see the additional calls made by individual analyses.
+
+By default, explicit edits and feature effects work without storing a training
+table. For automatic training grids and context effects set
+`fit(X_train, y_train, retain_for_analysis=True)` with a DataFrame.
+This keeps a separate CPU copy of active rows, targets, counts and settings.
+A subset fit uses a separate estimator and can require additional device memory.
+Row positions refer to the original input. Zero-count rows are excluded.
+Sampling with `max_context` disables shared-context analyses.
+
+Refitting invalidates new scoring in earlier sessions. Release old sessions
+to free their references to retained data. Estimator pickle and `save_context`
+omit the extra copy. Treat saved fitted state as sensitive even without it.
+
 ## Context size
 
 Both modes of Causilo 1.5 use all eligible context rows by default
