@@ -20,9 +20,6 @@ rows in `X` and `y`. When enabled, it also prepares the context cache.
 `predict(X)` applies the fitted preprocessing and uses the fixed checkpoint
 to make predictions for query rows.
 
-For gradients with respect to numeric query inputs, see
-[differentiable prediction](differentiable.md).
-
 ## Context size
 
 Both modes of Causilo 1.5 use all eligible context rows by default
@@ -335,3 +332,9 @@ sum no larger than `2**53`. Integer-valued floats are accepted. Zero-count rows
 are skipped when fitting. Both versions store one row per supplied observation
 with a positive count. Results can differ from explicit repetition because of
 floating-point rounding. Saved estimators retain their row counts.
+
+## Advanced usage
+
+[Input gradients (experimental)](differentiable.md) shows how to differentiate
+a prediction with respect to numeric query values. This requires a single
+fitted member and, for Causilo 1.5, a CPU fit. Default ensembles are unsupported.

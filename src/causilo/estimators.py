@@ -261,9 +261,11 @@ class CausiloClassifier(ClassifierMixin, BaseEstimator):
         return self.classes_[probabilities.argmax(axis=1)]
 
     def differentiable_predictor(self, *, output_type: str = "probability"):
-        """Return a query callable for probabilities or logits in class order.
+        """Experimental input gradients for probabilities or logits in class order.
 
-        For input gradients on a single numeric member, see docs/differentiable.md.
+        Return a callable that preserves the query's autograd graph.
+        Requires a single numeric member (CPU for 1.5). Default ensembles
+        are unsupported. See docs/differentiable.md for rank discontinuities.
         """
         from .differentiable import DifferentiablePredictor
 
@@ -395,9 +397,11 @@ class CausiloRegressor(RegressorMixin, BaseEstimator):
         return fitted_engine(self).predict(X, output_type=output_type, levels=levels)
 
     def differentiable_predictor(self, *, output_type: str = "mean"):
-        """Return a query callable for the mean or median in target units.
+        """Experimental input gradients for the mean or median in target units.
 
-        For input gradients on a single numeric member, see docs/differentiable.md.
+        Return a callable that preserves the query's autograd graph.
+        Requires a single numeric member (CPU for 1.5). Default ensembles
+        are unsupported. See docs/differentiable.md for rank discontinuities.
         """
         from .differentiable import DifferentiablePredictor
 

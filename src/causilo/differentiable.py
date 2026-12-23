@@ -25,7 +25,11 @@ def _query_module(engine, state, output_type):
 
 
 class DifferentiablePredictor:
-    """Predict in public output units with a private, lazily prepared context."""
+    """Experimental callable for local derivatives with a fixed context.
+
+    Use the estimator factory. The integration attributes and cache helpers
+    described in docs/differentiable.md may change between releases.
+    """
 
     def __init__(self, estimator, *, output_type: str | None = None) -> None:
         engine = fitted_engine(estimator)
@@ -84,7 +88,7 @@ class DifferentiablePredictor:
             raise RuntimeError("Model parameters or buffers changed. Create a new differentiable predictor")
 
     def prepare(self) -> str:
-        """Optionally warm up the private cache without exposing fitted tensors."""
+        """Warm the private cache and return a diagnostic describing its source."""
         self.check_fitted()
         if self._cache is not None:
             return "reused_private_cache"
