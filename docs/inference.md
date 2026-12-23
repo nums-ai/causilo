@@ -161,9 +161,11 @@ average all available predictions.
 
 ## Explain a prediction
 
-Install [Causilo Explainer](https://github.com/nums-ai/causilo-explainer)
-separately to explore a class probability or a regression mean. The
-experimental package currently requires Causilo 1.5.1.
+You can use **Causilo Explainer** with your fitted classifier or regressor
+to see which features contributed to a class probability or a regression mean.
+Install it from its own GitHub repository,
+[nums-ai/causilo-explainer ↗](https://github.com/nums-ai/causilo-explainer).
+It currently requires Causilo 1.5.1.
 
 ```sh
 python -m pip install git+https://github.com/nums-ai/causilo-explainer.git
@@ -197,7 +199,7 @@ analysis = explainer.explain(X_test.iloc[[0]])
 print(analysis.context_effects([0, 1]).result.removals)
 ```
 
-The [worked example](https://github.com/nums-ai/causilo-explainer/blob/main/examples/classification.py)
+The [worked example ↗](https://github.com/nums-ai/causilo-explainer/blob/main/examples/classification.py)
 also compares what-if scenarios, searches for edits that reach a target
 probability, and saves an interactive dashboard.
 

@@ -60,7 +60,14 @@ set `max_context=200_000`. Set `model_version="1.0"` to use **Causilo 1.0**.
 
 ### Explain a prediction
 
-[Causilo Explainer](https://github.com/nums-ai/causilo-explainer) shows which features contributed to a prediction and how the score changes when you edit an input or remove a training row. See [installation and examples](docs/inference.md#explain-a-prediction) for this experimental companion package.
+[![Open nums-ai/causilo-explainer on GitHub](https://img.shields.io/badge/GitHub-nums--ai%2Fcausilo--explainer-24292f?logo=github&style=flat)](https://github.com/nums-ai/causilo-explainer)
+
+Curious why your model made a particular prediction? With **Causilo Explainer**,
+you can see which features contributed, try changing an input, or check how
+the score changes when you remove a training row.
+
+[Get started with your fitted model](docs/inference.md#explain-a-prediction)
+or [try a complete example in the Explainer repository ↗](https://github.com/nums-ai/causilo-explainer#explain-one-prediction).
 
 ## Benchmarks
 
