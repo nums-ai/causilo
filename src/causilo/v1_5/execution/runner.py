@@ -28,19 +28,21 @@ from .row import RowRunner
 class ModelRunner:
     """Run one model's column, row and prediction stages.
 
-    Callers place the model on its device, enter inference mode, and serialize
-    predictions on that model. Stage plans belong to each call.
+    Ordinary calls disable gradients at each stage. A private CPU runner
+    can preserve the caller's graph for cached query differentiation.
     """
 
-    def __init__(self, model: Model, device: torch.device):
+    def __init__(self, model: Model, device: torch.device, *, track_grad: bool = False):
+        if track_grad and device.type != "cpu":
+            raise ValueError("Tracking query gradients requires a CPU runner")
         if any(block.training for block in model.modules()):
             raise ValueError("ModelRunner requires model.eval().")
         self.model = model
         self.device = device
-        self.feature_embedding = FeatureEmbeddingRunner(model.feature_embedding, device)
-        self.row = RowRunner(model.row, device)
-        self.columns = ColumnRunner(model.columns, device)
-        self.prediction = PredictionRunner(model.prediction, device)
+        self.feature_embedding = FeatureEmbeddingRunner(model.feature_embedding, device, track_grad=track_grad)
+        self.row = RowRunner(model.row, device, track_grad=track_grad)
+        self.columns = ColumnRunner(model.columns, device, track_grad=track_grad)
+        self.prediction = PredictionRunner(model.prediction, device, track_grad=track_grad)
 
     def _encode_rows(
         self,

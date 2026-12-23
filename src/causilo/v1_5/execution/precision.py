@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 
 import torch
 from torch import Tensor
@@ -41,11 +42,12 @@ def run_inference(
     forward_fn: Callable[..., Tensor],
     *args,
     stage: Stage,
+    track_grad: bool = False,
 ) -> Tensor:
     """Apply the stage precision without modifying checkpoint parameters."""
     # Keep regular tensors when the caller has not entered inference mode.
     with (
-        torch.no_grad(),
+        nullcontext() if track_grad else torch.no_grad(),
         torch.autocast(
             device_type=device.type, dtype=torch.float16, enabled=stage_dtype(stage, device) == torch.float16,
         ),

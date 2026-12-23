@@ -1,4 +1,4 @@
-"""Behavioral contracts against public predictions; no pretrained downloads."""
+"""Compare query gradients with public predictions on local and opt-in hosted checkpoints."""
 
 import copy
 import io
@@ -102,6 +102,13 @@ def test_prediction_gradient_and_fitted_state(
     result, prepared = forward(x, return_preprocessed=True)
     assert result.device.type == "cpu"
     assert prepared.shape == (3, 4)
+    # NumPy preprocessing cannot carry the query graph. Check its Torch
+    # counterpart directly, including retained column order and both tails.
+    normalized = (
+        state.dataset.query_table(query, slice(None)) if version == "1.5"
+        else state.dataset.query_tables(query)["none"]
+    )
+    np.testing.assert_allclose(prepared.detach().cpu().numpy(), normalized, atol=1e-6, rtol=1e-6)
     assert sorted(forward.retained_features_) == [0, 1, 2, 3]
     np.testing.assert_allclose(result.detach().numpy(), expected, atol=3e-6, rtol=3e-6)
     selected = result[:, 0] if result.ndim == 2 else result
@@ -484,6 +491,42 @@ def test_15_duplicate_columns_follow_query_order(checkpoint15):
     other = predict(swapped)
     torch.testing.assert_close(other, y)
     torch.testing.assert_close(torch.autograd.grad(other.sum(), x)[0], gradient)
+
+
+@pytest.mark.parametrize("cache", [False, True])
+def test_15_local_slopes_on_either_side_of_a_rank_jump(checkpoint15, cache):
+    # The middle context row changes the empirical rank at zero. Differences
+    # confined to one side approximate the derivative. Crossing zero includes
+    # a discrete change in the embedding that the local gradient cannot encode.
+    context = np.arange(-4., 5.)[:, None]
+    model = CausiloRegressor(
+        checkpoint_path=checkpoint15("regression"), mode="light", device="cpu", use_kv_cache=cache,
+    ).fit(context, context[:, 0])
+    predict = model.differentiable_predictor()
+    query = np.array([[-0.01], [0.0], [0.01]])
+    x = torch.tensor(query, requires_grad=True)
+    result = predict(x)
+    np.testing.assert_allclose(result.detach().numpy(), model.predict(query), atol=3e-6, rtol=3e-6)
+    gradient = torch.autograd.grad(result.sum(), x)[0].numpy().ravel()
+    assert np.isfinite(gradient).all()
+    step = 0.003
+    delta = (model.predict(query + step) - model.predict(query - step)) / (2 * step)
+    np.testing.assert_allclose(gradient[[0, 2]], delta[[0, 2]], atol=3e-4, rtol=.03)
+    # Halving the interval preserves the jump and approximately doubles
+    # the secant slope, unlike the bounded gradient at the tie.
+    half = (model.predict(query[1:2] + step / 2) - model.predict(query[1:2] - step / 2)) / step
+    assert abs(delta[1]) > 10 * abs(gradient[1])
+    np.testing.assert_allclose(half[0], 2 * delta[1], rtol=.15)
+
+
+@pytest.mark.parametrize("kind,task", [(CausiloClassifier, "classification"), (CausiloRegressor, "regression")])
+def test_15_default_ensemble_never_silently_selects_one_member(checkpoint15, kind, task):
+    context, query, _, targets = data()
+    model = kind(checkpoint_path=checkpoint15(task), device="cpu").fit(context, targets[task])
+    before = model.predict(query)
+    with pytest.raises(NotImplementedError, match="n_estimators=1"):
+        model.differentiable_predictor()
+    np.testing.assert_array_equal(model.predict(query), before)
 
 
 @pytest.mark.pretrained

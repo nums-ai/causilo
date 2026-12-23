@@ -11,9 +11,9 @@ from .memory import Stage, Workload
 class RowRunner:
     """Own the buffers and precision policy for row interaction."""
 
-    def __init__(self, block: RowBlock, device: torch.device):
+    def __init__(self, block: RowBlock, device: torch.device, *, track_grad: bool = False):
         self.block = block
-        self.chunks = ChunkRunner(device)
+        self.chunks = ChunkRunner(device, track_grad=track_grad)
 
     def pool(self, latents: Tensor) -> Tensor:
         return self.chunks.run(

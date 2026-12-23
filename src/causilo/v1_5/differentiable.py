@@ -1,15 +1,13 @@
 """Single-member query path for Causilo 1.5."""
 
 import numpy as np
-import torch
 from torch import Tensor, nn
 
 from .execution.cache import ContextCache
-from .execution.column import column_features
 from .execution.fit import FitState
 from .execution.quantiles import regression_stats
+from .execution.runner import ModelRunner
 from .execution.serialization import _copy_cache_to_cpu
-from .nn.ecdf import WeightedECDF
 
 
 class QueryModule(nn.Module):
@@ -40,6 +38,7 @@ class QueryModule(nn.Module):
 
     def prepare(self, engine, state: FitState) -> ContextCache:
         # The inference runner builds inference tensors even when the fit was uncached.
+        self.runner = ModelRunner(self.model, engine.device, track_grad=True)
         self.weights = _copy_cache_to_cpu(state.runner.weights)
         caches = state.caches if state.caches is not None else state.runner.build_cache(state.dataset)
         return _copy_cache_to_cpu(caches[0])
@@ -52,28 +51,8 @@ class QueryModule(nn.Module):
             for start, stop in self.ties:
                 ordered[:, start:stop] = query[:, start:stop].sort(dim=1, stable=True).values
             query = ordered
-        # Match the inference runner's FP32 policy inside mixed-precision callers.
-        with torch.autocast("cpu", enabled=False):
-            raw = self._predict_cached(query[None], cache)[0]
+        raw = self.runner.predict_cached(query[None], cache, weights=self.weights)[0]
         if self.num_classes:
-            return raw[:, :self.num_classes].float()
+            return raw.float()
         point = regression_stats(raw, self.output_type, None)
         return point.double() * float(self.target.scale_[0]) + float(self.target.mean_[0])
-
-    def _predict_cached(self, table: Tensor, cache: ContextCache) -> Tensor:
-        """Use the fitted neural blocks directly. The inference runner disables autograd."""
-        model = self.model
-        context = cache.column_ecdf_context
-        if cache.column_ecdf_cumulative is not None:
-            context = WeightedECDF(context, cache.column_ecdf_cumulative)
-        cells = model.feature_embedding(column_features(table), context, None)
-        latents = None
-        for i, layer in enumerate(model.columns.layers):
-            rows = layer.query(cells, cache.columns.layers[i]).transpose(1, 2)
-            latents = model.row.refine(rows, latents, layer_index=i)
-            if i + 1 < len(model.columns.layers):
-                latents, cells = latents.split((model.row.num_latents, rows.shape[-2]), dim=-2)
-                cells = cells.transpose(1, 2)
-        pooled = model.row.pool_latents(latents)
-        hidden = model.prediction.query(pooled, cache.prediction, weights=self.weights)
-        return model.prediction.head(hidden)
