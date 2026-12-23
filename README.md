@@ -65,7 +65,7 @@ set `max_context=200_000`. Set `model_version="1.0"` to use **Causilo 1.0**.
 Use **Causilo Explainer** to inspect feature contributions and compare
 predictions after changing an input or removing a training row.
 
-See [installation and usage](docs/inference.md#explain-a-prediction) or the
+See the [installation instructions ↗](https://github.com/nums-ai/causilo-explainer#install) and
 [worked example in the Explainer repository ↗](https://github.com/nums-ai/causilo-explainer#explain-one-prediction).
 
 ## Benchmarks
