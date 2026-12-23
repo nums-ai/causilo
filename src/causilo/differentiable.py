@@ -1,7 +1,6 @@
 """Opt-in, fixed-context prediction with gradients over the query only."""
 
 from copy import deepcopy
-from math import log
 
 import torch
 from torch import Tensor
@@ -53,9 +52,8 @@ class DifferentiablePredictor:
             self.retained_features_ = self._query.retained
             self._fitted_caches = state.caches
             self._cache = None
-            self._normalization = tuple(
-                torch.tensor(values, device="cpu", dtype=torch.float64) for values in self._query.statistics
-            )
+            self.n_estimators_ = self._query.count
+            self.preprocessed_space_ = "normalized" if self.n_estimators_ == 1 else "retained_input"
             tensors = self._tensors()
             self._stamps = {name: _tensor_stamp(t) for name, t in tensors.items()}
             # Copy the module tree once so a forward never swaps live parameters.
@@ -116,16 +114,9 @@ class DifferentiablePredictor:
     def _preprocess(self, X: Tensor) -> Tensor:
         # Convert on CPU to avoid requesting double precision on MPS in backward.
         numeric = X.cpu().double()[:, self.retained_features_]
-        center, spread, lower, upper = self._normalization
-        scaled = (numeric - center) / spread
-        bounded = scaled.clamp(lower, upper)
-        tail = torch.asinh(scaled - bounded)
-        if self._engine.source.architecture == RUNTIME15_FORMAT and torch.isinf(scaled).any():
-            # Match the Base view when a finite query overflows standardization.
-            rows, cols = torch.where(torch.isinf(scaled))
-            half = numeric[rows, cols] * 0.5 - center[cols] * 0.5
-            tail[rows, cols] = half.sign() * (half.abs().log() - spread[cols].log() + log(4))
-        prepared = (bounded + tail).float().to(self.device)
+        # Ensembles branch into several fitted views. Expose their shared
+        # input so derivatives include every member, in original units.
+        prepared = numeric if self.n_estimators_ > 1 else self._query.single_view(numeric)
         if not torch.isfinite(prepared).all():
             raise ValueError("Fitted preprocessing produced nonfinite query features")
         return prepared
@@ -133,10 +124,11 @@ class DifferentiablePredictor:
     def __call__(
         self, X: Tensor, *, feature_names=None, return_preprocessed: bool = False,
     ) -> Tensor | tuple[Tensor, Tensor]:
-        """Return CPU predictions, optionally paired with the normalized query.
+        """Return CPU predictions, optionally paired with the shared query tensor.
 
         X is a dense float tensor in fitted column order. Set requires_grad=True
-        to differentiate in original units. Normalized columns follow retained_features_.
+        to differentiate in original units. Columns follow retained_features_.
+        See preprocessed_space_ for the units of this intermediate tensor.
         """
         self._validate(X, feature_names)
         self.prepare()

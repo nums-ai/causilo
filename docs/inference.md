@@ -336,5 +336,5 @@ floating-point rounding. Saved estimators retain their row counts.
 ## Advanced usage
 
 [Input gradients (experimental)](differentiable.md) shows how to differentiate
-a prediction with respect to numeric query values. This requires a single
-fitted member and, for Causilo 1.5, a CPU fit. Default ensembles are unsupported.
+a prediction with respect to numeric query values. It uses the fitted ensemble, including
+the default configuration. Causilo 1.5 requires a shared context on CPU.

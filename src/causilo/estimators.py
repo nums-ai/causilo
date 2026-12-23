@@ -264,8 +264,8 @@ class CausiloClassifier(ClassifierMixin, BaseEstimator):
         """Experimental input gradients for probabilities or logits in class order.
 
         Return a callable that preserves the query's autograd graph.
-        Requires a single numeric member (CPU for 1.5). Default ensembles
-        are unsupported. See docs/differentiable.md for rank discontinuities.
+        Uses all fitted members for numeric inputs. Causilo 1.5 requires a
+        shared CPU context. See docs/differentiable.md for rank discontinuities.
         """
         from .differentiable import DifferentiablePredictor
 
@@ -400,8 +400,8 @@ class CausiloRegressor(RegressorMixin, BaseEstimator):
         """Experimental input gradients for the mean or median in target units.
 
         Return a callable that preserves the query's autograd graph.
-        Requires a single numeric member (CPU for 1.5). Default ensembles
-        are unsupported. See docs/differentiable.md for rank discontinuities.
+        Uses all fitted members for numeric inputs. Causilo 1.5 requires a
+        shared CPU context. See docs/differentiable.md for rank discontinuities.
         """
         from .differentiable import DifferentiablePredictor
 

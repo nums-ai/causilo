@@ -5,7 +5,7 @@ import io
 import pickle
 import subprocess
 import sys
-from dataclasses import fields, is_dataclass
+from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
 
 import joblib
@@ -300,8 +300,12 @@ def test_unfitted_unsupported_and_refit_contracts(cpu_model):
     for kind, task in [(CausiloClassifier, "classification"), (CausiloRegressor, "regression")]:
         model = cpu_model(kind, n_estimators=2).fit(context, targets[task])
         state = model._engine.state
-        with pytest.raises(NotImplementedError, match="n_estimators=1"):
-            model.differentiable_predictor()
+        predict = model.differentiable_predictor()
+        assert predict.n_estimators_ == 2
+        np.testing.assert_allclose(
+            predict(torch.tensor(query)).numpy(), public_prediction(model, query, predict.output_type),
+            atol=3e-6, rtol=3e-6,
+        )
         assert model._engine.state is state
     model, query = fitted_classifier(cpu_model)
     forward = model.differentiable_predictor()
@@ -365,8 +369,7 @@ def test_fitted_options_are_preserved_until_refit(cpu_model, kind, task):
     model.fit(context, targets[task])
     with pytest.raises(RuntimeError, match="changed"):
         forward(x)
-    with pytest.raises(NotImplementedError, match="n_estimators=1"):
-        model.differentiable_predictor()
+    assert model.differentiable_predictor().n_estimators_ == 8
 
 
 @pytest.mark.parametrize("categorical", [False, True])
@@ -417,11 +420,12 @@ def test_overlapping_predictors_do_not_replace_fitted_weights(cpu_model):
     ("classification", "probability"), ("classification", "logits"),
     ("regression", "mean"), ("regression", "median"),
 ])
-def test_15_ignores_outer_cpu_autocast(checkpoint15, cache, task, output):
+@pytest.mark.parametrize("members", [1, None])
+def test_15_ignores_outer_cpu_autocast(checkpoint15, cache, task, output, members):
     context, query, _, targets = data()
     kind = CausiloClassifier if task == "classification" else CausiloRegressor
     model = kind(
-        checkpoint_path=checkpoint15(task), n_estimators=1, device="cpu", use_kv_cache=cache,
+        checkpoint_path=checkpoint15(task), n_estimators=members, device="cpu", use_kv_cache=cache,
     ).fit(context, targets[task])
     predict = model.differentiable_predictor(output_type=output)
     x = torch.tensor(query, requires_grad=True)
@@ -435,12 +439,13 @@ def test_15_ignores_outer_cpu_autocast(checkpoint15, cache, task, output):
 
 
 @pytest.mark.parametrize("cache", [False, True])
-def test_15_finite_queries_can_overflow_during_standardization(checkpoint15, cache):
+@pytest.mark.parametrize("members", [1, None])
+def test_15_finite_queries_can_overflow_during_standardization(checkpoint15, cache, members):
     context, query, _, targets = data()
     context[:, 0] *= 1e-9
     query[:, 0] = [1e308, -1e308, 1e-9]
     model = CausiloRegressor(
-        checkpoint_path=checkpoint15("regression"), n_estimators=1, device="cpu", use_kv_cache=cache,
+        checkpoint_path=checkpoint15("regression"), n_estimators=members, device="cpu", use_kv_cache=cache,
     ).fit(context, targets["regression"])
     x = torch.tensor(query, requires_grad=True)
     result = model.differentiable_predictor()(x)
@@ -519,30 +524,111 @@ def test_15_local_slopes_on_either_side_of_a_rank_jump(checkpoint15, cache):
     np.testing.assert_allclose(half[0], 2 * delta[1], rtol=.15)
 
 
-@pytest.mark.parametrize("kind,task", [(CausiloClassifier, "classification"), (CausiloRegressor, "regression")])
-def test_15_default_ensemble_never_silently_selects_one_member(checkpoint15, kind, task):
-    context, query, _, targets = data()
-    model = kind(checkpoint_path=checkpoint15(task), device="cpu").fit(context, targets[task])
-    before = model.predict(query)
-    with pytest.raises(NotImplementedError, match="n_estimators=1"):
-        model.differentiable_predictor()
-    np.testing.assert_array_equal(model.predict(query), before)
-
-
-@pytest.mark.pretrained
-@pytest.mark.parametrize("version,device", [("1.0", "cpu"), ("1.0", "mps"), ("1.5", "cpu")])
 @pytest.mark.parametrize("cache", [False, True])
 @pytest.mark.parametrize("task,output", [
     ("classification", "probability"), ("classification", "logits"),
     ("regression", "mean"), ("regression", "median"),
 ])
-def test_pretrained_prediction_and_gradient(batch_runtime, task, output, cache, version, device):
+def test_default_ensemble(cpu_model, task, output, cache):
+    context, query, counts, targets = data()
+    kind = CausiloClassifier if task == "classification" else CausiloRegressor
+    model = cpu_model(kind, n_estimators=None, use_kv_cache=cache, random_state=17).fit(
+        context, targets[task], sample_count=counts,
+    )
+    state = model._engine.state
+    if model.model_version == "1.5" and cache:
+        # Exercise member groups split across cache entries.
+        if len(state.caches) == 1:
+            group, = state.caches
+            state = replace(state, caches=(group.members(slice(0, 2)), group.members(slice(2, None))))
+            model._engine.state = state
+    predict = model.differentiable_predictor(output_type=output)
+    assert predict.n_estimators_ == (4 if task == "classification" and model.model_version == "1.5" else 8)
+    assert predict.preprocessed_space_ == "retained_input"
+    expected = public_prediction(model, query, output)
+    x = torch.tensor(query, requires_grad=True)
+    result, retained = predict(x, return_preprocessed=True)
+    np.testing.assert_allclose(result.detach().numpy(), expected, atol=3e-6, rtol=3e-6)
+    chosen = result[:, 0] if result.ndim == 2 else result
+    grad, intermediate = torch.autograd.grad(chosen.sum(), (x, retained))
+    torch.testing.assert_close(grad[:, predict.retained_features_], intermediate)
+    assert torch.count_nonzero(grad[:, -1]) == 0
+    assert torch.isfinite(grad).all()
+    assert predict.prepare() == "reused_private_cache"
+    assert model._engine.state is state
+    assert all(parameter.grad is None for parameter in model._engine.model.parameters())
+
+    difference = _finite_difference(model, query, output)
+    np.testing.assert_allclose(grad.numpy(), difference, atol=3e-4, rtol=.05)
+    assert np.linalg.norm(grad.numpy() - difference) < .15 * np.linalg.norm(difference)
+
+
+def test_ensemble_views_match_fitted_transforms(cpu_model, monkeypatch):
+    from causilo.v1_5.data import feature_views
+
+    context, query, counts, targets = data()
+    context[3, 2] = np.nan
+    context[:, 1] = context[:, 0]
+    query = np.vstack((query, context[1:3]))
+    # Force the 1.5 transforms to span multiple fitted column blocks.
+    monkeypatch.setattr(feature_views, "_BLOCK_CELLS", 28)
+    model = cpu_model(CausiloRegressor, n_estimators=None, retain_preprocessing=False).fit(
+        context, targets["regression"], sample_count=counts,
+    )
+    dataset = model._engine.state.dataset
+    predict = model.differentiable_predictor()
+    predict.prepare()
+    runner = predict._query.runner
+    observed = []
+    original = runner.predict_cached
+
+    def capture(table, *args, **kwargs):
+        observed.append(table.detach().numpy())
+        return original(table, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "predict_cached", capture)
+    x = torch.tensor(query, requires_grad=True)
+    prediction = predict(x)
+    if model.model_version == "1.5":
+        expected = dataset.signed_views(dataset.query_table(query, slice(None)), slice(None))
+    else:
+        views = dataset.query_tables(query)
+        expected = np.stack([
+            views[member.normalization][:, member.feature_order] for member in dataset.members_by_normalization()
+        ])
+    np.testing.assert_allclose(np.concatenate(observed), expected, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(prediction.detach().numpy(), model.predict(query), atol=3e-6, rtol=3e-6)
+    assert torch.isfinite(torch.autograd.grad(prediction.sum(), x)[0]).all()
+
+
+def _finite_difference(model, query, output):
+    # Stay inside a rank interval and compare against ordinary prediction.
+    step = .003
+    shifts = np.eye(query.shape[1]) * step
+    points = np.concatenate([query + shift for shift in np.vstack((shifts, -shifts))])
+    values = public_prediction(model, points, output)
+    scores = values[:, 0] if values.ndim == 2 else values
+    plus, minus = scores.reshape(2, query.shape[1], len(query))
+    return (plus - minus).T / (2 * step)
+
+
+@pytest.mark.pretrained
+@pytest.mark.parametrize("version,device,members", [
+    ("1.0", "cpu", 1), ("1.0", "mps", 1), ("1.5", "cpu", 1),
+    ("1.0", "cpu", None), ("1.5", "cpu", None),
+])
+@pytest.mark.parametrize("cache", [False, True])
+@pytest.mark.parametrize("task,output", [
+    ("classification", "probability"), ("classification", "logits"),
+    ("regression", "mean"), ("regression", "median"),
+])
+def test_pretrained_prediction_and_gradient(batch_runtime, task, output, cache, version, device, members):
     """Opt-in smoke test with the official pinned checkpoint and synthetic data."""
     if device == "mps" and not torch.backends.mps.is_available():
         pytest.skip("MPS unavailable")
     context, query, counts, targets = data()
     kind = CausiloClassifier if task == "classification" else CausiloRegressor
-    model = kind(model_version=version, n_estimators=1, device=device, use_kv_cache=cache).fit(
+    model = kind(model_version=version, n_estimators=members, device=device, use_kv_cache=cache).fit(
         context, targets[task], sample_count=counts,
     )
     x = torch.tensor(query[:1], dtype=torch.float64, requires_grad=True)
@@ -551,15 +637,7 @@ def test_pretrained_prediction_and_gradient(batch_runtime, task, output, cache, 
     np.testing.assert_allclose(prediction.detach().numpy(), expected, atol=3e-5, rtol=3e-5)
     chosen = prediction[:, 0] if prediction.ndim == 2 else prediction
     gradient = torch.autograd.grad(chosen.sum(), x)[0].numpy()
-    step = .003
-    differences = np.empty_like(query[:1])
-    for column in range(x.shape[1]):
-        shift = np.zeros_like(query[:1])
-        shift[:, column] = step
-        plus = public_prediction(model, query[:1] + shift, output)
-        minus = public_prediction(model, query[:1] - shift, output)
-        difference = (plus - minus) / (2 * step)
-        differences[:, column] = difference[:, 0] if difference.ndim == 2 else difference
+    differences = _finite_difference(model, query[:1], output)
     np.testing.assert_allclose(gradient, differences, atol=3e-4, rtol=.03)
     assert all(parameter.grad is None for parameter in model._engine.model.parameters())
 
