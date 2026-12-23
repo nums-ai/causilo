@@ -67,9 +67,13 @@ def outputs(estimator, query):
 
 
 @pytest.mark.parametrize("version", ["1.0", "1.5"])
-@pytest.mark.parametrize("case", ["binary", "multiclass", "ecoc", "regression"])
-@pytest.mark.parametrize("members", [1, 8])
-@pytest.mark.parametrize("cache", [False, True])
+# Cover both cache modes and ensemble sizes per task, pairing them both ways across tasks.
+@pytest.mark.parametrize(("case", "members", "cache"), [
+    ("binary", 1, True), ("binary", 8, False),
+    ("multiclass", 1, True), ("multiclass", 8, False),
+    ("ecoc", 1, False), ("ecoc", 8, True),
+    ("regression", 1, False), ("regression", 8, True),
+])
 def test_fitted_attributes_pickle_before_and_after_predict(
     version, case, members, cache, checkpoint_factory, checkpoint15, mixed_data, batch_runtime,
 ):

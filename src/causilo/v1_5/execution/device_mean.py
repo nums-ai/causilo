@@ -17,11 +17,16 @@ def _resident(cache, device):
     )
 
 
+def _supports_trimmed_mean(capability):
+    """Keep the device path on the validated Ada and Hopper architectures."""
+    return capability == (8, 9) or capability[0] == 9
+
+
 def trimmed_mean_reducer(runner, dataset, caches, alignment):
     """Select a single full CUDA group and prepare its small reduction inputs lazily."""
     if (
         not HAS_TRITON or runner.device.type != "cuda" or torch.version.hip is not None
-        or torch.cuda.get_device_capability(runner.device)[0] != 9
+        or not _supports_trimmed_mean(torch.cuda.get_device_capability(runner.device))
     ):
         return None
     signs = dataset.ensemble.target_signs

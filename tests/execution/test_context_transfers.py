@@ -6,9 +6,14 @@ import torch
 
 from causilo import CausiloRegressor
 from causilo.v1_5.execution import memory, transfers
+from causilo.v1_5.execution.chunks import ChunkPlan
 from causilo.v1_5.execution.memory import Stage, Workload
+from causilo.v1_5.execution.predictor import PredictionRunner
 from causilo.v1_5.execution.recompute import RecomputeRunner
+from causilo.v1_5.execution.serialization import _copy_cache_to_cpu
 from causilo.v1_5.nn.cache import BlockCache, KVPair
+from causilo.v1_5.nn.model_config import ModelConfig
+from causilo.v1_5.nn.prediction import PredictionBlock
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 
@@ -31,6 +36,117 @@ def test_cpu_copy_preserves_views_and_avoids_cuda(monkeypatch):
     assert result.key is original.key and result.value is original.value
     cache = BlockCache({0: original, 1: original})
     assert not transfers.streamable_layers(cache, original.key, None, torch.device("cpu"))
+
+
+@torch.inference_mode()
+def test_contiguous_interleaved_pairs_share_a_transfer():
+    packed = torch.randn(2, 3, 11, 2, 4, 8)
+    key, value = (x.transpose(-3, -2) for x in packed.unbind(-3))
+    pair = KVPair(key, value)
+    assert pair._interleaved_projection().is_set_to(packed)
+    restored = KVPair.from_transfer(pair.transfer_tensors())
+    assert restored.key.is_set_to(key) and restored.value.is_set_to(value)
+    (sliced,) = pair[1:].transfer_tensors()
+    assert sliced.is_set_to(packed[1:])
+    assert len(pair[:, 1:].transfer_tensors()) == 2
+    assert KVPair(pair[1:].key, pair[:1].value)._interleaved_projection() is None
+    assert KVPair(key, value.clone())._interleaved_projection() is None
+    assert KVPair(value, key)._interleaved_projection() is None
+    assert KVPair(key, key)._interleaved_projection() is None
+
+
+@torch.inference_mode()
+def test_interleaved_transfer_ignores_singleton_batch_stride():
+    packed = torch.randn(1, 19, 2, 8, 16)
+    key, value = (part.transpose(-3, -2).squeeze(0).unsqueeze(0) for part in packed.unbind(-3))
+    assert key.stride(0) == value.stride(0) != packed.stride(0)
+    assert KVPair(key, value)._interleaved_projection().is_set_to(packed)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda)])
+def test_export_interleaved_cache_owns_compact_cpu_storage(device):
+    packed = torch.randn(1, 19, 2, 8, 16, device=device, requires_grad=True)
+    pair = KVPair(*(part.transpose(-3, -2) for part in packed.unbind(-3)))
+    if device == "cuda":
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        before = torch.cuda.memory_allocated()
+    saved = _copy_cache_to_cpu(BlockCache({0: pair})).layers[0]
+    if device == "cuda":
+        assert torch.cuda.max_memory_allocated() == before
+    for actual, original in ((saved.key, pair.key), (saved.value, pair.value)):
+        assert actual.device.type == "cpu" and not actual.requires_grad
+        assert actual.untyped_storage().nbytes() == actual.nbytes
+        assert actual.transpose(-3, -2).is_contiguous()
+        torch.testing.assert_close(actual, original.detach().cpu(), rtol=0, atol=0)
+        assert actual.data_ptr() != original.data_ptr()
+
+
+def _cuda_prediction_cache(members):
+    pytest.importorskip("triton")
+    if torch.version.hip is not None:
+        pytest.skip("Requires NVIDIA CUDA")
+    device = torch.device("cuda", 0)
+    config = ModelConfig(width=32, column_depth=1, prediction_depth=3, max_classes=0)
+    runner = PredictionRunner(PredictionBlock(config).to(device).eval(), device)
+    context = torch.randn(members, 127, config.prediction_width, device=device)
+    query = torch.randn(members, 33, config.prediction_width, device=device)
+    cache = runner.build_cache(context, torch.randn(members, 127, device=device))
+    return runner, query, cache
+
+
+@cuda
+@pytest.mark.parametrize("members", [1, 2])
+@torch.inference_mode()
+def test_interleaved_cache_offload_and_streaming_match_resident_predictions(monkeypatch, members):
+    runner, query, cache = _cuda_prediction_cache(members)
+    device = query.device
+    assert all(p.key.stride(-2) == 2 * query.shape[-1] for p in cache.layers.values())
+    expected = runner.predict_cached(query, cache, num_classes=0)
+    torch.cuda.synchronize(device)
+    torch.cuda.reset_peak_memory_stats(device)
+    before = torch.cuda.memory_allocated(device)
+    host = cache.to("cpu")
+    assert torch.cuda.max_memory_allocated(device) == before
+    for moved in (host, host.to(device)):
+        for pair in moved.layers.values():
+            assert pair._interleaved_projection() is not None
+        actual = runner.predict_cached(query, moved, num_classes=0)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    monkeypatch.setattr(transfers, "_MIN_LAYER_BYTES", 1)
+    original = runner.block.query
+
+    def check_stream(rows, layers, **kwargs):
+        assert not isinstance(layers, BlockCache)
+        return original(rows, layers, **kwargs)
+
+    monkeypatch.setattr(runner.block, "query", check_stream)
+    actual = runner.predict_cached(query, host, num_classes=0)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@cuda
+@torch.inference_mode()
+def test_chunked_prediction_uploads_only_the_selected_packed_members(monkeypatch):
+    runner, query, cache = _cuda_prediction_cache(5)
+    host = cache.to("cpu")
+    monkeypatch.setattr(ChunkPlan, "choose", lambda items, _, device: ChunkPlan(items, 2, device, True))
+    expected = runner.predict_cached(query, cache, num_classes=0)
+    original = runner.block.query
+    chunks = []
+
+    def check_uploaded_layers(rows, selected, **kwargs):
+        chunks.append(rows.shape[0])
+        for pair in selected.layers.values():
+            (packed,) = pair.transfer_tensors()
+            assert packed.is_cuda and packed.shape[0] == rows.shape[0]
+            assert packed.storage_offset() == 0 and packed.untyped_storage().nbytes() == packed.nbytes
+        return original(rows, selected, **kwargs)
+
+    monkeypatch.setattr(runner.block, "query", check_uploaded_layers)
+    actual = runner.predict_cached(query, host, num_classes=0)
+    assert chunks == [2, 2, 1]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_host_memory_respects_parent_limit_and_physical_headroom(tmp_path, monkeypatch):
@@ -119,6 +235,26 @@ def test_cuda_host_copies_own_storage_and_fallback(monkeypatch):
 
 
 @cuda
+@pytest.mark.parametrize("pinned", [False, True])
+@torch.inference_mode()
+def test_packed_host_copy_uses_one_buffer(monkeypatch, pinned):
+    device = torch.device("cuda", 0)
+    monkeypatch.setattr(transfers, "_MIN_LAYER_BYTES", 1)
+    if not pinned:
+        monkeypatch.setattr(transfers, "host_available_bytes", lambda: 1)
+    packed = torch.randn(2, 19, 2, 8, 16, device=device, dtype=torch.float16)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    with transfers.host_cache_copies(device, packed.nbytes) as copy:
+        pair = copy(KVPair.from_transfer((packed,)))
+    assert torch.cuda.max_memory_allocated() == before
+    host = pair._interleaved_projection()
+    assert host is not None and host.is_pinned() == pinned
+    torch.testing.assert_close(host, packed.cpu(), atol=0, rtol=0)
+
+
+@cuda
 @torch.inference_mode()
 def test_cuda_host_copy_propagates_unrelated_errors(monkeypatch):
     source = _pair("cuda", 7)
@@ -136,11 +272,17 @@ def test_cuda_host_copy_propagates_unrelated_errors(monkeypatch):
 @cuda
 @torch.inference_mode()
 @pytest.mark.parametrize("pinned", [False, True])
-def test_cuda_alternating_layers_on_caller_stream_are_exact(monkeypatch, pinned):
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_cuda_alternating_layers_on_caller_stream_are_exact(monkeypatch, pinned, interleaved):
     device = torch.device("cuda", 0)
     monkeypatch.setattr(transfers, "_MIN_LAYER_BYTES", 1)
     saved = [_pair("cpu", i, transposed=True) for i in range(5)]
-    if pinned:
+    if interleaved:
+        saved = [
+            KVPair.from_transfer((torch.randn(2, 7, 2, 3, 8, dtype=torch.float16, pin_memory=pinned),))
+            for _ in range(5)
+        ]
+    elif pinned:
         saved = [KVPair(p.key.pin_memory(), p.value.pin_memory()) for p in saved]
     cache = BlockCache(dict(enumerate(saved)))
     rows = torch.zeros((2, 4, 8), device=device)
@@ -153,14 +295,24 @@ def test_cuda_alternating_layers_on_caller_stream_are_exact(monkeypatch, pinned)
             result = []
             pointers = []
             for layer in layers:
+                assert (layer._interleaved_projection() is not None) == interleaved
                 pointers.append(layer.key.data_ptr())
                 result.append((layer.key + layer.value).clone())
     caller.synchronize()
-    assert len(set(pointers)) == 2
+    assert len(set(pointers)) == 2 and pointers[2:] == pointers[:-2]
     for output, source in zip(result, saved, strict=True):
         torch.testing.assert_close(output.cpu(), source.key + source.value, rtol=0, atol=0, check_stride=True)
     monkeypatch.setattr(transfers, "execution_budget", lambda device: 1)
     assert not transfers.streamable_layers(cache, rows, work, device)
+
+
+def test_mixed_storage_with_matching_strides_skips_streaming():
+    packed = torch.randn(2, 7, 2, 3, 8)
+    pair = KVPair.from_transfer((packed,))
+    other = KVPair.from_transfer((packed.clone(),))
+    cache = BlockCache({0: pair, 1: KVPair(pair.key, other.value)})
+    with transfers.device_cache_layers(cache, torch.device("cuda", 0)) as layers:
+        assert layers is None
 
 
 @cuda

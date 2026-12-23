@@ -18,6 +18,7 @@ from causilo.v1_5.execution.memory import Stage
 from causilo.v1_5.execution.predictor import PredictionRunner
 from causilo.v1_5.execution.recompute import RecomputeRunner
 from causilo.v1_5.execution.runner import ModelRunner
+from causilo.v1_5.kernels import HAS_TRITON
 from causilo.v1_5.nn.cache import KVPair
 from causilo.v1_5.nn.column import ColumnLayer
 from causilo.v1_5.nn.model_config import ROW_HEADS, ROW_LATENTS, ModelConfig
@@ -106,6 +107,21 @@ def test_final_prediction_prefill_builds_kv_without_evaluating_queries(device, m
         cached = PredictionRunner(block, device).build_cache(rows, targets).layers[1]
     for actual, expected in ((cached.key, reference.key), (cached.value, reference.value)):
         torch.testing.assert_close(actual, expected, atol=0, rtol=0, check_stride=True)
+
+
+@pytest.mark.parametrize("device", cpu_and_cuda)
+def test_prediction_cache_uses_the_same_layout_through_the_last_layer(device):
+    config = ModelConfig(width=32, column_depth=1, prediction_depth=3)
+    block = PredictionBlock(config).to(device).eval()
+    rows = torch.randn(2, 31, config.prediction_width, device=device)
+    with torch.inference_mode(), torch.autocast(device, dtype=torch.float16, enabled=device == "cuda"):
+        layers = block.build_context(rows).layers
+    for pair in layers.values():
+        assert pair.key.stride() == pair.value.stride() == layers[0].key.stride()
+    if device == "cuda" and torch.version.hip is None and HAS_TRITON:
+        assert layers[0].key.stride(-2) == 2 * config.prediction_width
+    else:
+        assert layers[0].key.stride(-2) == config.prediction_width
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")

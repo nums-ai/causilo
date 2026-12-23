@@ -51,7 +51,8 @@ class PredictionBlock(nn.Module):
         cache = BlockCache()
         for index in range(len(self.layers) - 1):
             rows, cache.layers[index] = self.layers[index].prefill(rows, context_rows=rows.shape[-2], weights=weights)
-        cache.layers[len(self.layers) - 1] = self.layers[-1].prepare(rows, contiguous=True)
+        # Keep one K/V stride throughout cached prediction, including this query-free final layer.
+        cache.layers[len(self.layers) - 1] = self.layers[-1].prepare(rows, match_prefill=True)
         return cache
 
     def query(self, rows: Tensor, cache: BlockCache | Iterable[KVPair], weights: FrequencyWeights | None = None) -> Tensor:

@@ -8,6 +8,7 @@ from causilo.model_selection import RUNTIME15_FORMAT, read_local_checkpoint
 from causilo.v1_5.checkpoints import load_checkpoint
 from causilo.v1_5.execution import precision, quantiles
 from causilo.v1_5.nn.checkpoint import validate_checkpoint
+from causilo.v1_5.nn.column import ColumnAttention
 from causilo.v1_5.nn.layers import normalization
 from causilo.v1_5.nn.layers.attention import Attention
 from causilo.v1_5.nn.layers.feedforward import FeedForward
@@ -94,13 +95,19 @@ def test_loader_validates_native_config(changes, message):
         validate_checkpoint(record | changes)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA SwiGLU precision")
-def test_swiglu_product_matches_bf16_rounding():
+@pytest.fixture
+def gated_product():
+    if not torch.cuda.is_available():
+        pytest.skip("Requires CUDA SwiGLU precision")
     pytest.importorskip("triton")
     if torch.version.hip is not None or not precision.supports_bf16(torch.device("cuda")):
         pytest.skip("Requires native NVIDIA BF16")
     from causilo.v1_5.kernels.triton.swiglu import gated_product
 
+    return gated_product
+
+
+def test_swiglu_product_matches_bf16_rounding(gated_product):
     bits = torch.arange(-32768, 32768, device="cuda", dtype=torch.int32).to(torch.int16)
     gate = bits.view(torch.float16)
     value = gate.roll(1009)
@@ -114,15 +121,9 @@ def test_swiglu_product_matches_bf16_rounding():
     assert torch.equal(actual.view(torch.int16)[valid], expected.view(torch.int16)[valid])
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA SwiGLU precision")
 @pytest.mark.parametrize("size", [1, 255, 256, 257, 65537])
 @torch.inference_mode()
-def test_cuda_swiglu_can_reuse_value_storage(size):
-    pytest.importorskip("triton")
-    if torch.version.hip is not None or not precision.supports_bf16(torch.device("cuda")):
-        pytest.skip("Requires native NVIDIA BF16")
-    from causilo.v1_5.kernels.triton.swiglu import gated_product
-
+def test_cuda_swiglu_can_reuse_value_storage(size, gated_product):
     gate_bits = torch.arange(size, device="cuda", dtype=torch.int32).to(torch.int16)
     gate = gate_bits.clone().view(torch.float16)
     value = gate.roll(1009)
@@ -225,6 +226,30 @@ def test_head_normalization_fallback_matches_torch_for_strided_inputs(device):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="Requires NVIDIA CUDA")
+@pytest.mark.parametrize("head_width", [8, 16, 32, 64, 128])
+def test_interleaved_projection_matches_packed_heads_and_preserves_values(head_width):
+    pytest.importorskip("triton")
+    layer = Attention(width=3 * head_width, heads=3, scale_query=False).cuda().eval()
+    rows = torch.randn(2, 3, 19, layer.width, device="cuda")
+    context = rows[..., :17, :]
+    original = rows.clone()
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+        query, key, value = torch.nn.functional._in_projection_packed(
+            rows, context, context, layer.projection.weight, layer.projection.bias,
+        )
+        projected, joint = layer.project(rows, context)
+        torch.testing.assert_close(projected, _torch_head_rms(layer._heads(query)), rtol=0, atol=0)
+        for pair in (joint, layer.prepare_context(context, match_prefill=True)):
+            torch.testing.assert_close(pair.key, _torch_head_rms(layer._heads(key)), rtol=0, atol=0)
+            torch.testing.assert_close(pair.value, layer._heads(value), rtol=0, atol=0)
+            assert pair.key.stride() == pair.value.stride()
+            assert pair.key.stride(-2) == 2 * layer.width
+            assert pair.key.untyped_storage().nbytes() == 2 * pair.key.nbytes
+            assert pair.value.data_ptr() == pair.key.data_ptr() + layer.width * pair.key.element_size()
+    assert torch.equal(rows, original)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="Requires NVIDIA CUDA")
 def test_cuda_projected_cache_keeps_only_two_disjoint_head_buffers():
     pytest.importorskip("triton")
     layer = Attention(width=32, heads=4, scale_query=False).cuda().half()
@@ -238,7 +263,7 @@ def test_cuda_projected_cache_keeps_only_two_disjoint_head_buffers():
         actual_query, joint = layer.project(rows, context)
         torch.testing.assert_close(actual_query, _torch_head_rms(layer._heads(query)), rtol=0, atol=0)
         expected_key = _torch_head_rms(layer._heads(key))
-        for cache in (joint, layer.prepare_context(context, contiguous=True)):
+        for cache in (joint, layer.prepare_context(context, match_prefill=True)):
             torch.testing.assert_close(cache.key, expected_key, rtol=0, atol=0, check_stride=True)
             torch.testing.assert_close(cache.value, layer._heads(value), rtol=0, atol=0, check_stride=True)
             storage = cache.key.untyped_storage()
@@ -278,3 +303,62 @@ def test_native_quantile_tails_follow_adjacent_points_and_preserve_request_order
     torch.testing.assert_close(
         quantiles.interpolate_quantiles(values, [0.65, 0.65]), actual[:, [1, 3]], rtol=0, atol=0,
     )
+
+
+@pytest.fixture
+def large_strided_column():
+    if not torch.cuda.is_available():
+        pytest.skip("Requires CUDA autocast")
+    layer = ColumnAttention(256, 8, 2, scale_query=False).cuda().eval()
+    rows = torch.randn(1, 4096, 8, 256, device="cuda").transpose(1, 2)
+    update = torch.randn(rows.shape, dtype=torch.float16, device="cuda")
+    return layer, rows, update
+
+
+def test_column_releases_strided_fp32_norm_before_expansion(large_strided_column):
+    import weakref
+
+    layer, rows, update = large_strided_column
+    buffers = []
+
+    def remember_norm(module, inputs, output):
+        assert output.dtype == torch.float32
+        buffers.append(weakref.ref(output))
+
+    def check_projection(module, inputs):
+        assert inputs[0].dtype == torch.float16
+        assert buffers[0]() is None
+
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+        residual = rows + update
+        expected = residual + layer.feedforward(layer.feedforward_norm(residual))
+        with (
+            layer.feedforward_norm.register_forward_hook(remember_norm),
+            layer.feedforward.value.register_forward_pre_hook(check_projection),
+        ):
+            actual = layer._finish(rows, update)
+    assert len(buffers) == 1
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("global_hook", [False, True])
+def test_large_column_hooks_see_original_normalization(large_strided_column, global_hook):
+    layer, rows, update = large_strided_column
+    observed = []
+
+    def observe(module, inputs):
+        if module is layer.feedforward:
+            observed.append(inputs[0])
+
+    register = (
+        torch.nn.modules.module.register_module_forward_pre_hook
+        if global_hook else layer.feedforward.register_forward_pre_hook
+    )
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+        normalized = layer.feedforward_norm(rows + update)
+        expected = layer._finish(rows, update)
+        with register(observe):
+            actual = layer._finish(rows, update)
+    assert len(observed) == 1
+    torch.testing.assert_close(observed[0], normalized, atol=0, rtol=0)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)

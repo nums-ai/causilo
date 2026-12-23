@@ -223,11 +223,13 @@ class CacheRunner:
                 with device_cache_layers(cache, self.device) as layers:
                     if layers is not None:
                         return operation(part, layers)
+            if section is None:
+                return operation(part, cache.to(self.device))
             selected = BlockCache({
                 index: KVPair(
-                    batch_items(pair.key, leading, section).to(self.device),
-                    batch_items(pair.value, leading, section).to(self.device),
-                )
+                    batch_items(pair.key, leading, section),
+                    batch_items(pair.value, leading, section),
+                ).to(self.device)
                 for index, pair in cache.layers.items()
             })
             return operation(part, selected)

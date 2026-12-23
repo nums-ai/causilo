@@ -234,44 +234,23 @@ def test_column_summary_oom_retries_group_without_partial_state(small_model, mon
     assert widths[0] > 1 and widths[-1] == 1
 
 
-def test_row_trace_oom_retries_after_completed_rows(small_model, monkeypatch):
+@pytest.mark.parametrize("stage", ["_row_trace", "_replay_row"])
+def test_row_oom_retries_only_the_failed_tile(small_model, monkeypatch, stage):
     model, table, targets = small_model
     runner = RecomputeRunner(model, torch.device("cpu"))
     bound_tiles(monkeypatch, 4)
     with torch.inference_mode():
         expected = runner.predict(table, targets)
-    original = runner._row_trace
+    original = getattr(runner, stage)
     calls = []
 
-    def fail_second_tile(value):
+    def fail_second_tile(value, *args):
         calls.append(value.shape[1])
         if len(calls) == 2:
-            raise torch.cuda.OutOfMemoryError("injected row checkpoint failure")
-        return original(value)
+            raise torch.cuda.OutOfMemoryError(f"injected {stage} failure")
+        return original(value, *args)
 
-    monkeypatch.setattr(runner, "_row_trace", fail_second_tile)
-    with torch.inference_mode():
-        actual = runner.predict(table, targets)
-    torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
-    assert calls[:3] == [4, 4, 2]
-
-
-def test_replayed_row_oom_never_reapplies_completed_updates(small_model, monkeypatch):
-    model, table, targets = small_model
-    runner = RecomputeRunner(model, torch.device("cpu"))
-    bound_tiles(monkeypatch, 4)
-    with torch.inference_mode():
-        expected = runner.predict(table, targets)
-    original = runner._replay_row
-    calls = []
-
-    def fail_second_tile(value, trace):
-        calls.append(value.shape[1])
-        if len(calls) == 2:
-            raise torch.cuda.OutOfMemoryError("injected row replay failure")
-        return original(value, trace)
-
-    monkeypatch.setattr(runner, "_replay_row", fail_second_tile)
+    monkeypatch.setattr(runner, stage, fail_second_tile)
     with torch.inference_mode():
         actual = runner.predict(table, targets)
     torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
