@@ -137,9 +137,15 @@ class AttentionLayer(nn.Module):
         self.attention_norm = create_norm(width)
         self.feedforward_norm = create_norm(width)
 
-    def _finish(self, rows: Tensor, update: Tensor) -> Tensor:
+    def _feedforward_input(self, rows: Tensor, update: Tensor) -> tuple[Tensor, Tensor]:
         combined = rows + update
-        return combined + self.feedforward(self.feedforward_norm(combined))
+        return combined, self.feedforward_norm(combined)
+
+    def _finish(self, rows: Tensor, update: Tensor) -> Tensor:
+        combined, normalized = self._feedforward_input(rows, update)
+        output = self.feedforward(normalized)
+        del normalized
+        return combined + output
 
     def prepare(self, context: Tensor, *, match_prefill: bool = False) -> KVPair:
         """Prepare K/V for replay without advancing any query rows."""
@@ -150,7 +156,11 @@ class AttentionLayer(nn.Module):
         query = self.attention.prepare_query(self.attention_norm(rows))
         update = self.attention.attend(query, context, weights)
         del query
-        return self._finish(rows, update)
+        combined, normalized = self._feedforward_input(rows, update)
+        del update
+        output = self.feedforward(normalized)
+        del normalized
+        return combined + output
 
     def forward(
         self,
@@ -164,7 +174,12 @@ class AttentionLayer(nn.Module):
         query, keys = self._project(rows, context, context_rows, separate_kv=separate_kv)
         update = self.attention.attend(query, keys, weights)
         del query, keys
-        return self._finish(rows, update)
+        # Release the attention output in the owning frame before expanding the grid.
+        combined, normalized = self._feedforward_input(rows, update)
+        del update
+        output = self.feedforward(normalized)
+        del normalized
+        return combined + output
 
     def prefill(
         self,
