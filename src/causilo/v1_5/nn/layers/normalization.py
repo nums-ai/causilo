@@ -11,21 +11,29 @@ _MIN_FUSED_ELEMENTS = 8 * 1024 * 1024
 _MIN_STRIDED_ELEMENTS = 16 * 1024 * 1024  # 64 MiB of FP32 values
 
 
+def _can_normalize_grid(x: Tensor, norm: nn.RMSNorm) -> bool:
+    """Match the vectorized FP32 CUDA reduction used by the width-256 checkpoint."""
+    return (
+        x.numel() >= _MIN_STRIDED_ELEMENTS
+        and x.is_cuda and HAS_TRITON and torch.version.hip is None
+        and not torch.compiler.is_compiling() and not norm.training and torch.is_inference_mode_enabled()
+        and x.layout == torch.strided and x.ndim in (3, 4) and x.shape[-1] == 256
+        and x.dtype == torch.float32 and not x.is_neg()
+        and x.stride(-1) == 1 and all(s > 0 for s in x.stride()[:-1])
+        and norm.normalized_shape == (256,) and norm.eps is not None
+        and norm.weight is not None and norm.weight.shape == (256,)
+        and norm.weight.dtype == x.dtype and norm.weight.device == x.device
+        and norm.weight.is_contiguous() and not norm.weight.is_neg()
+        # Match the alignment of the four-value loads in the native CUDA path.
+        and norm.weight.storage_offset() % 4 == 0 and x.storage_offset() % 4 == 0
+    )
+
+
 class ColumnRMSNorm(nn.RMSNorm):
     """Read large transposed grids and sliced column tiles without a contiguous copy."""
 
     def forward(self, x: Tensor) -> Tensor:
-        if (
-            x.numel() >= _MIN_STRIDED_ELEMENTS
-            and x.is_cuda and HAS_TRITON and torch.version.hip is None
-            and not x.is_contiguous()
-            and not self.training and torch.is_inference_mode_enabled() and not torch.compiler.is_compiling()
-            and x.ndim in (3, 4) and x.shape[-1] == 256 and x.dtype == torch.float32
-            and x.stride(-1) == 1 and all(s > 0 for s in x.stride()[:-1])
-            and self.normalized_shape == (256,) and self.eps is not None
-            and self.weight is not None and self.weight.dtype == torch.float32
-            and self.weight.device == x.device and self.weight.is_contiguous()
-        ):
+        if not x.is_contiguous() and _can_normalize_grid(x, self):
             from ...kernels.triton.column_normalization import normalize_columns
 
             return normalize_columns(x, self.weight, self.eps)

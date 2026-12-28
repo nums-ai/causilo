@@ -77,3 +77,44 @@ def test_column_norm_falls_back_for_small_or_unsupported_inputs(monkeypatch):
             norm.train()(x)
         norm.eval()(x).sum().backward()
         assert norm.weight.grad is not None
+
+
+@cuda
+@torch.inference_mode()
+@pytest.mark.parametrize("rows", [255, 256, 257])
+def test_column_norm_uses_kernel_from_64_mib(rows):
+    from causilo.v1_5.kernels.triton import column_normalization as kernel
+
+    # With 256 features, 256 rows give exactly 64 MiB of FP32 input.
+    x = torch.randn(1, rows, 256, 256, device="cuda").transpose(1, 2)
+    norm = normalization.ColumnRMSNorm(256, eps=1e-5, device="cuda").eval()
+    expected = nn.functional.rms_norm(x, (256,), norm.weight, norm.eps)
+    with patch.object(kernel, "normalize_columns", wraps=kernel.normalize_columns) as run:
+        actual = norm(x)
+    assert run.call_count == int(rows >= 256)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, check_stride=True)
+
+
+@cuda
+@torch.inference_mode()
+def test_column_norm_keeps_native_view_and_weight_checks(monkeypatch):
+    from causilo.v1_5.kernels.triton import column_normalization as kernel
+
+    monkeypatch.setattr(normalization, "_MIN_STRIDED_ELEMENTS", 1)
+    norm = normalization.ColumnRMSNorm(256, eps=1e-5, device="cuda").eval()
+    x = torch.randn(2, 9, 256, device="cuda")[:, :7]
+
+    def check(view):
+        expected = nn.functional.rms_norm(view, (256,), norm.weight, norm.eps)
+        torch.testing.assert_close(norm(view), expected, rtol=0, atol=0)
+
+    with patch.object(kernel, "normalize_columns", side_effect=AssertionError("unexpected kernel")):
+        check(torch._neg_view(x))
+        check(torch.randn(2, 7, 257, device="cuda")[..., 1:])
+        norm.weight = nn.Parameter(torch._neg_view(norm.weight))
+        check(x)
+        norm.weight = nn.Parameter(torch.ones(257, device="cuda")[1:])
+        check(x)
+        norm.weight = nn.Parameter(torch.ones(128, device="cuda"))
+        with pytest.raises(RuntimeError, match="weight"):
+            norm(x)
