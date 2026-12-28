@@ -10,10 +10,10 @@ from causilo.v1_5.nn.layers.attention import Attention
 from causilo.v1_5.nn.model_config import ROW_LATENTS
 
 
-@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("path", ["forward", "query", "prefill"])
 @pytest.mark.parametrize("large", [False, True])
 @torch.inference_mode()
-def test_column_drops_attention_output_before_expansion(monkeypatch, cached, large):
+def test_column_drops_attention_output_before_expansion(monkeypatch, path, large):
     layer = column.ColumnAttention(32, 4, 2, scale_query=False).eval()
     rows = torch.randn(2, 12, 7, 32).transpose(1, 2)
     context = torch.randn(2, 7, 4, 32)
@@ -34,7 +34,14 @@ def test_column_drops_attention_output_before_expansion(monkeypatch, cached, lar
         layer.attention.output.register_forward_hook(remember),
         layer.feedforward.value.register_forward_pre_hook(check),
     ):
-        actual = layer.query(rows, keys) if cached else layer(rows, context)
+        if path == "prefill":
+            actual, cache = layer.prefill(rows, context)
+            torch.testing.assert_close(cache.key, keys.key, rtol=0, atol=0)
+            torch.testing.assert_close(cache.value, keys.value, rtol=0, atol=0)
+        elif path == "query":
+            actual = layer.query(rows, keys)
+        else:
+            actual = layer(rows, context)
     assert len(outputs) == 1
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 

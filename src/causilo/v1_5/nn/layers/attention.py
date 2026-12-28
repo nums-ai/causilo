@@ -193,7 +193,12 @@ class AttentionLayer(nn.Module):
         query, keys = self._project(rows, context, context_rows)
         update = self.attention.attend(query, keys, weights)
         del query
-        return self._finish(rows, update), keys
+        # Keep the projected K/V for replay, but release the update before expansion.
+        combined, normalized = self._feedforward_input(rows, update)
+        del update
+        output = self.feedforward(normalized)
+        del normalized
+        return combined + output, keys
 
     def _project(
         self,
