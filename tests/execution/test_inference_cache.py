@@ -72,7 +72,8 @@ def test_column_prefill_normalizes_context_once_and_preserves_kv(device):
                           attention.projection.bias.chunk(3), strict=True)
         q, k, v = (F.linear(x, w, b) for x, w, b in projections)
         pair = KVPair(attention._normalized_heads(k), attention._heads(v))
-        ref_latents = gather._finish(latents, attention.attend(attention._normalized_heads(q), pair))
+        residual = latents + attention.attend(attention._normalized_heads(q), pair)
+        ref_latents = residual + gather.feedforward(gather.feedforward_norm(residual))
         expected, expected_cache = layer.broadcast.prefill(rows, ref_latents)
 
         norm_shapes = []

@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 import torch
@@ -333,10 +335,11 @@ def test_column_releases_strided_fp32_norm_before_expansion(large_strided_column
         residual = rows + update
         expected = residual + layer.feedforward(layer.feedforward_norm(residual))
         with (
+            patch.object(layer.attention, "attend", return_value=update),
             layer.feedforward_norm.register_forward_hook(remember_norm),
             layer.feedforward.value.register_forward_pre_hook(check_projection),
         ):
-            actual = layer._finish(rows, update)
+            actual = layer(rows, rows[..., :4, :])
     assert len(buffers) == 1
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
@@ -355,10 +358,12 @@ def test_large_column_hooks_see_original_normalization(large_strided_column, glo
         if global_hook else layer.feedforward.register_forward_pre_hook
     )
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+        keys = layer.prepare(rows[..., :4, :])
         normalized = layer.feedforward_norm(rows + update)
-        expected = layer._finish(rows, update)
-        with register(observe):
-            actual = layer._finish(rows, update)
+        with patch.object(layer.attention, "attend", return_value=update):
+            expected = layer.query(rows, keys)
+            with register(observe):
+                actual = layer.query(rows, keys)
     assert len(observed) == 1
     torch.testing.assert_close(observed[0], normalized, atol=0, rtol=0)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
