@@ -4,6 +4,8 @@ import torch
 from torch import Tensor, nn
 
 from ...kernels import HAS_TRITON
+from ..model_config import ROW_LATENTS
+from .hooks import has_forward_hooks
 
 # Smaller residuals finish in PyTorch before a specialized CUDA launch saves wall time.
 _MIN_FUSED_ELEMENTS = 8 * 1024 * 1024
@@ -34,10 +36,27 @@ class ColumnRMSNorm(nn.RMSNorm):
 
     def forward(self, x: Tensor) -> Tensor:
         if not x.is_contiguous() and _can_normalize_grid(x, self):
-            from ...kernels.triton.column_normalization import normalize_columns
+            from ...kernels.triton.attention_normalization import normalize_grid
 
-            return normalize_columns(x, self.weight, self.eps)
+            return normalize_grid(x, self.weight, self.eps)
         return super().forward(x)
+
+
+def row_context(query: Tensor, features: Tensor, norm: nn.Module) -> Tensor:
+    """Pack the normalized query and features without a full-size feature temporary."""
+    if (
+        type(norm) is nn.RMSNorm and _can_normalize_grid(features, norm)
+        and query.shape == (*features.shape[:-2], ROW_LATENTS, 256)
+        and query.dtype == features.dtype and query.device == features.device
+        # Packing bypasses the second call to norm. Preserve observable calls.
+        and "forward" not in vars(norm)
+        and getattr(norm, "_compiled_call_impl", True) is None
+        and not has_forward_hooks(norm)
+    ):
+        from ...kernels.triton.attention_normalization import normalize_grid
+
+        return normalize_grid(features, norm.weight, norm.eps, query=query)
+    return torch.cat((query, norm(features)), dim=-2)
 
 
 def create_norm(width: int, norm_type: type[nn.RMSNorm] = nn.RMSNorm) -> nn.RMSNorm:

@@ -6,7 +6,7 @@ from torch import Tensor, nn
 from .layers.attention import Attention
 from .layers.feedforward import FeedForward
 from .layers.hooks import has_forward_hooks
-from .layers.normalization import create_norm, feedforward_residual, large_residual
+from .layers.normalization import create_norm, feedforward_residual, large_residual, row_context
 from .model_config import EXPANSION, ROW_HEADS, ROW_LATENTS, ModelConfig
 
 
@@ -26,7 +26,7 @@ class RowLayer(nn.Module):
     @staticmethod
     def _gather(latents: Tensor, features: Tensor, attention: Attention, norm: nn.Module) -> Tensor:
         query = norm(latents)
-        context = torch.cat((query, norm(features)), dim=-2)
+        context = row_context(query, features, norm)
         return latents + attention(query, context)
 
     def replay_features(self, features: Tensor, broadcast_latents: Tensor) -> Tensor:
