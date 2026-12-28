@@ -35,18 +35,25 @@ class RowLayer(nn.Module):
         context = self.broadcast_norm(broadcast_latents)
         return features + self.broadcast(query, context)
 
+    def _can_bypass_broadcast_forward(self, full_query_count: int | None) -> bool:
+        """Allow direct projection only for standard, unhooked inference outside replay."""
+        return (
+            full_query_count is None
+            and not torch.compiler.is_compiling()
+            and not self.training
+            and torch.is_inference_mode_enabled()
+            and type(self.broadcast) is Attention
+            and not self.broadcast.training
+            and "forward" not in vars(self.broadcast)
+            and getattr(self.broadcast, "_compiled_call_impl", True) is None
+            and not has_forward_hooks(self.broadcast)
+        )
+
     def _broadcast_update(self, combined: Tensor, full_query_count: int | None) -> Tensor:
         query = self.broadcast_norm(combined)
         # A distinct, packed K/V view keeps the original projection layout even on latent-only replay.
         context = query[..., :ROW_LATENTS, :].contiguous()
-        if (
-            full_query_count is not None or torch.compiler.is_compiling()
-            or self.training or not torch.is_inference_mode_enabled()
-            or type(self.broadcast) is not Attention or self.broadcast.training
-            or "forward" in vars(self.broadcast)
-            or getattr(self.broadcast, "_compiled_call_impl", True) is not None
-            or has_forward_hooks(self.broadcast)
-        ):
+        if not self._can_bypass_broadcast_forward(full_query_count):
             return self.broadcast(query, context, full_query_count=full_query_count)
 
         # Only the projected tensors are needed during query scaling and attention.
