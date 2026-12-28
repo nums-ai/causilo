@@ -141,12 +141,6 @@ class AttentionLayer(nn.Module):
         combined = rows + update
         return combined, self.feedforward_norm(combined)
 
-    def _finish(self, rows: Tensor, update: Tensor) -> Tensor:
-        combined, normalized = self._feedforward_input(rows, update)
-        output = self.feedforward(normalized)
-        del normalized
-        return combined + output
-
     def prepare(self, context: Tensor, *, match_prefill: bool = False) -> KVPair:
         """Prepare K/V for replay without advancing any query rows."""
         return self.attention.prepare_context(self.attention_norm(context), match_prefill=match_prefill)
