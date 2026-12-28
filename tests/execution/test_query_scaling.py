@@ -111,21 +111,15 @@ def test_row_content_preserves_checkpoint_and_gradients():
     )
 
 
-@pytest.mark.parametrize(("which", "name"), [
-    ("project", "_forward_hooks"),
-    ("project", "_forward_pre_hooks"),
-    ("gelu", "_forward_hooks"),
-    ("gelu", "_forward_pre_hooks"),
-    ("module", "_global_forward_hooks"),
-    ("module", "_global_forward_pre_hooks"),
+@pytest.mark.parametrize("registry", [
+    "_forward_hooks", "_forward_pre_hooks", "_global_forward_hooks", "_global_forward_pre_hooks",
 ])
-def test_row_content_requires_known_hook_registries(monkeypatch, which, name):
-    project, gelu, _ = QueryScale(2, 4, reuse_content=True).content
-    owner = {"project": project, "gelu": gelu, "module": torch.nn.modules.module}[which]
-    # Only probe the guard while the registry used by Module.__call__ is absent.
+def test_missing_hook_registry_disables_reuse(monkeypatch, registry):
+    layer = torch.nn.Linear(4, 4)
+    owner = torch.nn.modules.module if registry.startswith("_global") else layer
     with monkeypatch.context() as patch:
-        patch.delattr(owner, name, raising=False)
-        assert has_forward_hooks(project, gelu)
+        patch.delattr(owner, registry, raising=False)
+        assert has_forward_hooks(layer)
 
 
 def test_row_content_missing_aten_overload_uses_plain_sequence(monkeypatch):

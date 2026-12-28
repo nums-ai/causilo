@@ -58,6 +58,16 @@ set `max_context=200_000`. Set `model_version="1.0"` to use **Causilo 1.0**.
 
 `fit` prepares preprocessing and an inference context from your labeled table. `predict` uses that context with fixed model weights.
 
+### Explain a prediction
+
+[![Open nums-ai/causilo-explainer on GitHub](https://img.shields.io/badge/GitHub-nums--ai%2Fcausilo--explainer-24292f?logo=github&style=flat)](https://github.com/nums-ai/causilo-explainer)
+
+Use **Causilo Explainer** to inspect feature contributions and compare
+predictions after changing an input or removing a training row.
+
+See the [installation instructions ↗](https://github.com/nums-ai/causilo-explainer#install) and
+[worked example in the Explainer repository ↗](https://github.com/nums-ai/causilo-explainer#explain-one-prediction).
+
 ## Benchmarks
 
 <a href="https://nums.world/blog/causilo-1-5/#predictive-performance">
@@ -88,7 +98,7 @@ set `max_context=200_000`. Set `model_version="1.0"` to use **Causilo 1.0**.
 
 Code is licensed under [Apache-2.0](LICENSE).
 
-Causilo 1.5 weights are licensed under the [Nums AI Model License](https://huggingface.co/nums-ai/causilo-1.5/blob/4ca2275bae85014a19422e8c18fcf8f24c5c14e1/LICENSE).
+Causilo 1.5 weights are licensed under the [Nums AI Model License](https://huggingface.co/nums-ai/causilo-1.5/blob/main/LICENSE).
 
 ## Citation
 
