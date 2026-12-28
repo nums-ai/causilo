@@ -71,7 +71,7 @@ pip install causilo-explainer
 ```
 
 [Quickstart ↗](https://nums-ai.github.io/causilo-explainer/getting-started.html) ·
-[Worked example ↗](https://github.com/nums-ai/causilo-explainer#explain-one-prediction)
+[Interactive Playground ↗](https://nums-ai.github.io/causilo-explainer/)
 
 ## Benchmarks
 
