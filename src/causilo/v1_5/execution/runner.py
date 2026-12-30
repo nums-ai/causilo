@@ -59,7 +59,7 @@ class ModelRunner:
             features = self.columns(
                 features, index, context_rows, cache=cache, weights=weights,
             )
-            updated = self.row.refine(features, latents, index)
+            updated = self.row.refine(features, latents, index, cached=cache is not None)
             if index != last:
                 latents, features = updated.split((ROW_LATENTS, features.shape[-2]), dim=-2)
                 # Keep the latent prefix without retaining the full grid through the next row layer.

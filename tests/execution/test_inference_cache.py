@@ -359,10 +359,10 @@ def test_runner_releases_embedding_grid_before_row_attention(checkpoint15, monke
         grids.append(weakref.ref(result))
         return result
 
-    def check_row(part, latents, index):
+    def check_row(part, latents, index, *, cached):
         if index == 0:
             assert grids[-1]() is None
-        return refine(part, latents, index)
+        return refine(part, latents, index, cached=cached)
 
     monkeypatch.setattr(runner, "feature_embedding", track_grid)
     monkeypatch.setattr(runner.row, "refine", check_row)

@@ -15,6 +15,7 @@ from .memory import (
     CUDA_MAX_BATCH_ITEMS,
     FP32_BYTES,
     MAX_EXECUTION_ATTEMPTS,
+    Stage,
     Workload,
     empty_device_cache,
     execution_budget,
@@ -60,9 +61,24 @@ class ChunkPlan:
         limit = max(1, min(items, kernel_limit, max(0, budget - retained) // item_bytes))
         return cls(items, limit, device, keep_on_device)
 
-    def slices(self):
-        for start in range(0, self.items, self.limit):
-            yield slice(start, min(start + self.limit, self.items))
+    def partitions(self, *, independent_rows: bool):
+        """Yield input and destination slices for the current memory limit."""
+        if not independent_rows or self.items <= self.limit:
+            for start in range(0, self.items, self.limit):
+                section = slice(start, min(start + self.limit, self.items))
+                yield section, section
+            return
+
+        # Even a one-row difference can change the CUDA projection kernel.
+        # Put longer partitions first so each short one can reread its predecessor.
+        count = (self.items + self.limit - 1) // self.limit
+        size, extra = divmod(self.items, count)
+        width = size + (extra > 0)
+        start = 0
+        for index in range(count):
+            stop = start + size + (index < extra)
+            yield slice(stop - width, stop), slice(start, stop)
+            start = stop
 
     def shrink(self):
         self.failures += 1
@@ -125,8 +141,12 @@ class ChunkRunner:
                 pass
         return torch.empty(shape, dtype=dtype, device="cpu")
 
-    def run_indexed(self, operation, rows: Tensor, workload: Workload, *, on_retry=None) -> Tensor:
+    def run_indexed(
+        self, operation, rows: Tensor, workload: Workload, *, on_retry=None, independent_rows: bool = False,
+    ) -> Tensor:
         """Keep only one input tile and one assembled destination alive."""
+        if independent_rows and workload.stage is not Stage.ROW:
+            raise ValueError("Overlapping inputs require independent row refinement.")
         leading = tuple(rows.shape[:-2])
         items = math.prod(leading)
         plan = ChunkPlan.choose(items, workload, self.device)
@@ -143,17 +163,19 @@ class ChunkRunner:
                         with reserve_host_spill(result.nbytes):
                             return result.cpu()
                     return result
-                for section in plan.slices():
-                    part = batch_items(rows, leading, section).to(self.device, non_blocking=True)
+                for read, write in plan.partitions(independent_rows=independent_rows):
+                    part = batch_items(rows, leading, read).to(self.device, non_blocking=True)
                     result = run_inference(
-                        self.device, operation, part, section, stage=workload.stage,
+                        self.device, operation, part, read, stage=workload.stage,
                     )
+                    if read.start < write.start:
+                        result = result[1:]
                     if destination is None:
                         reservations = ExitStack()
                         destination = self._allocate_output_buffer(
                             (items, *result.shape[1:]), result.dtype, plan.keep_on_device, reservations,
                         )
-                    destination[section].copy_(result, non_blocking=destination.is_pinned())
+                    destination[write].copy_(result, non_blocking=destination.is_pinned())
                     part = result = None
                 if self.device.type == "cuda" and destination.device.type == "cpu" and destination.is_pinned():
                     torch.cuda.current_stream(self.device).synchronize()
