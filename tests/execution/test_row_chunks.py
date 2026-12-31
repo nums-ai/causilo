@@ -75,7 +75,7 @@ def test_row_inputs_stay_aligned_across_retries(monkeypatch, transposed, failure
 
     if failure == "allocation":
         monkeypatch.setattr(runner.chunks, "_allocate_output_buffer", fail_first_allocation)
-    result = runner.refine(features, latents, 0, cached=False)
+    result = runner.refine(features, latents, 0, prefill=False)
     if failure:
         assert attempts == [5] * (1 if failure == "allocation" else 2) + [3] * 4
     else:
@@ -109,7 +109,7 @@ def test_duplicate_rows_see_the_same_projection_size(monkeypatch, members, rows,
         return part + len(part)
 
     block = SimpleNamespace(width=1, num_latents=1, layers=[SimpleNamespace(final=True)], refine=project)
-    output = RowRunner(block, CPU).refine(features, None, 0, cached=False)
+    output = RowRunner(block, CPU).refine(features, None, 0, prefill=False)
     assert torch.equal(output[0, left], output[0, right])
     assert sizes == [width] * count
     assert torch.equal(output, features + width)
@@ -128,13 +128,25 @@ def test_duplicate_rows_across_cuda_normalization_boundary(monkeypatch, tokens):
     latents = torch.randn(511, ROW_LATENTS, 256, device=device)
     features[256].copy_(features[255])
     latents[256].copy_(latents[255])
-    result = RowRunner(block, device).refine(features, latents, 0, cached=False)
+    result = RowRunner(block, device).refine(features, latents, 0, prefill=False)
     assert torch.equal(result[255], result[256])
 
 
-@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize(
+    "cached, queries, boundary, widths",
+    [
+        # With seven training rows, the second direct tile ends after three queries.
+        pytest.param(False, 7, 3, [5, 5, 5], id="direct"),
+        # Cached queries start at zero. The second tile rereads the fifth row.
+        pytest.param(True, 9, 5, [5, 5], id="cached-boundary"),
+        # Balance 5 + 5 + 1 into 4 + 4 + 3 before overlapping the last tile.
+        pytest.param(True, 11, 4, [4, 4, 4], id="cached-balanced"),
+    ],
+)
 @pytest.mark.parametrize("task", ["classification", "regression"])
-def test_duplicate_predictions_and_cache_partitioning(monkeypatch, checkpoint15, batch_runtime, task, cached):
+def test_duplicate_predictions_and_cache_partitioning(
+    monkeypatch, checkpoint15, batch_runtime, task, cached, queries, boundary, widths,
+):
     limit_rows(monkeypatch, 5)
     sizes = []
     refine = RowBlock.refine
@@ -144,18 +156,21 @@ def test_duplicate_predictions_and_cache_partitioning(monkeypatch, checkpoint15,
         return refine(self, features, latents, layer_index=layer_index)
 
     monkeypatch.setattr(RowBlock, "refine", record)
-    data = np.random.default_rng(15).normal(size=(14, 3))
-    data[10] = data[9]
+    data = np.random.default_rng(15).normal(size=(7 + queries, 3))
+    train, query = data[:7], data[7:]
+    query[boundary] = query[boundary - 1]
     classifier = task == "classification"
     estimator = CausiloClassifier if classifier else CausiloRegressor
     model = estimator(
         device="cpu", n_estimators=1, use_kv_cache=cached, checkpoint_path=checkpoint15(task),
-    ).fit(data[:7], np.arange(7) % 2 if classifier else data[:7, 0])
+    ).fit(train, np.arange(7) % 2 if classifier else train[:, 0])
+    assert sizes == ([5, 2] * 2 if cached else [])
+    sizes.clear()
+
     predict = model.predict_proba if classifier else model.predict
-    outputs = predict(data[7:])
-    np.testing.assert_array_equal(outputs[2], outputs[3])
-    # Both cached prefill and query keep their original full-then-tail slices.
-    assert sizes == ([5, 2] * 4 if cached else [5, 5, 5] * 2)
+    outputs = predict(query)
+    np.testing.assert_array_equal(outputs[boundary - 1], outputs[boundary])
+    assert sizes == widths * 2
 
 
 def test_overlap_rejects_other_stages():
