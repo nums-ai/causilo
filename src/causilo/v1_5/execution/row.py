@@ -21,17 +21,18 @@ class RowRunner:
             Workload(Stage.POOL, latents.shape[-2], self.block.width, output_elements=self.block.output_width),
         )
 
-    def refine(self, features: Tensor, latents: Tensor | None, layer_index: int) -> Tensor:
+    def refine(self, features: Tensor, latents: Tensor | None, layer_index: int, *, prefill: bool) -> Tensor:
         tokens = self.block.num_latents
         if not self.block.layers[layer_index].final:
             tokens += features.shape[-2]
         leading = tuple(features.shape[:-2])
 
-        def refine(part, section):
-            context = None if latents is None else batch_items(latents, leading, section).to(part.device)
+        def refine(part, read):
+            context = None if latents is None else batch_items(latents, leading, read).to(part.device)
             return self.block.refine(part, context, layer_index=layer_index)
 
         return self.chunks.run_indexed(
             refine, features,
             Workload(Stage.ROW, features.shape[-2], self.block.width, output_elements=tokens * self.block.width),
+            independent_rows=not prefill,
         )

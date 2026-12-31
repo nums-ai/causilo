@@ -52,6 +52,7 @@ class ModelRunner:
         weights: FrequencyWeights | None = None,
     ) -> Tensor:
         context_rows = targets.shape[-1] if targets is not None else None
+        prefill = cache is not None and context_rows is not None
         features = self.feature_embedding(features, targets, context=context, weights=weights)
         latents = None
         last = self.model.config.column_depth - 1
@@ -59,7 +60,7 @@ class ModelRunner:
             features = self.columns(
                 features, index, context_rows, cache=cache, weights=weights,
             )
-            updated = self.row.refine(features, latents, index)
+            updated = self.row.refine(features, latents, index, prefill=prefill)
             if index != last:
                 latents, features = updated.split((ROW_LATENTS, features.shape[-2]), dim=-2)
                 # Keep the latent prefix without retaining the full grid through the next row layer.
