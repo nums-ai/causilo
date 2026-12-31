@@ -4,13 +4,63 @@ import torch
 from torch import Tensor, nn
 
 from ...kernels import HAS_TRITON
+from ..model_config import ROW_LATENTS
+from .hooks import has_forward_hooks
 
 # Smaller residuals finish in PyTorch before a specialized CUDA launch saves wall time.
 _MIN_FUSED_ELEMENTS = 8 * 1024 * 1024
+# The isolated kernel wins earlier, but predictions can still be launch-bound at 32 MiB.
+_MIN_STRIDED_ELEMENTS = 16 * 1024 * 1024  # 64 MiB of FP32 values
 
 
-def create_norm(width: int) -> nn.RMSNorm:
-    return nn.RMSNorm(width, eps=1e-5)
+def _can_normalize_grid(x: Tensor, norm: nn.RMSNorm) -> bool:
+    """Match the vectorized FP32 CUDA reduction used by the width-256 checkpoint."""
+    return (
+        x.numel() >= _MIN_STRIDED_ELEMENTS
+        and x.is_cuda and HAS_TRITON and torch.version.hip is None
+        and not torch.compiler.is_compiling() and not norm.training and torch.is_inference_mode_enabled()
+        and x.layout == torch.strided and x.ndim in (3, 4) and x.shape[-1] == 256
+        and x.dtype == torch.float32 and not x.is_neg()
+        and x.stride(-1) == 1 and all(s > 0 for s in x.stride()[:-1])
+        and norm.normalized_shape == (256,) and norm.eps is not None
+        and norm.weight is not None and norm.weight.shape == (256,)
+        and norm.weight.dtype == x.dtype and norm.weight.device == x.device
+        and norm.weight.is_contiguous() and not norm.weight.is_neg()
+        # Match the alignment of the four-value loads in the native CUDA path.
+        and norm.weight.storage_offset() % 4 == 0 and x.storage_offset() % 4 == 0
+    )
+
+
+class ColumnRMSNorm(nn.RMSNorm):
+    """Read large transposed grids and sliced column tiles without a contiguous copy."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        if not x.is_contiguous() and _can_normalize_grid(x, self):
+            from ...kernels.triton.attention_normalization import normalize_grid
+
+            return normalize_grid(x, self.weight, self.eps)
+        return super().forward(x)
+
+
+def row_context(query: Tensor, features: Tensor, norm: nn.Module) -> Tensor:
+    """Pack the normalized query and features without a full-size feature temporary."""
+    if (
+        type(norm) is nn.RMSNorm and _can_normalize_grid(features, norm)
+        and query.shape == (*features.shape[:-2], ROW_LATENTS, 256)
+        and query.dtype == features.dtype and query.device == features.device
+        # Packing bypasses the second call to norm. Preserve observable calls.
+        and "forward" not in vars(norm)
+        and getattr(norm, "_compiled_call_impl", True) is None
+        and not has_forward_hooks(norm)
+    ):
+        from ...kernels.triton.attention_normalization import normalize_grid
+
+        return normalize_grid(features, norm.weight, norm.eps, query=query)
+    return torch.cat((query, norm(features)), dim=-2)
+
+
+def create_norm(width: int, norm_type: type[nn.RMSNorm] = nn.RMSNorm) -> nn.RMSNorm:
+    return norm_type(width, eps=1e-5)
 
 
 def large_residual(rows: Tensor, *, extra_elements: int = 0) -> bool:
